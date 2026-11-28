@@ -51,10 +51,13 @@
     "boot_image_packer": "uefi/pack-sargo.sh DONOR_BOOT.img (reuses prebuilt Mu-Silicium shim/FD and loader.efi)",
     "xnu_kernel": "BONITO kernel from paytondevs/p3axl-ios-2 CI run 46100073940 (commit e251cac9), sha256 48ccd5cd05196194cf9f379c4e29373d13559393d16207efc8a2c6a55dae3f72",
     "boot_image_built_with_real_donor": true,
-    "fastboot_boot_tested": false,
+    "fastboot_boot_tested": true,
     "partitions_flashed_or_erased_by_host": false,
-    "primary_blocker": "first fastboot boot of shim/out/sargo-boot.img not yet attempted",
-    "boot_image": "shim/out/sargo-boot.img from uefi/pack-sargo.sh recovery/twrp-3.7.1_12-1-sargo.img (2026-11-27): header/DTB/ramdisk/AVB identical to TWRP except kernel; sha256 3d1706083783b60bb6257d8b2a765745567a107e39cf908228a09325a067878c"
+    "primary_blocker": "no eMMC root driver in the built kernel (patches 0085/0086 skipped by CI as corrupt); no iOS root image yet; no touch/keys drivers for this board",
+    "boot_image": "shim/out/sargo-shim-boot.img sha256 b353257ab3ac69619bdacb2d0508e16a70bfd1d614d07c9e0dad46c30a1fd643 (commit 09b3358)",
+    "boot_path": "direct-boot shim (shim/build.sh), no UEFI; display via ABL's PP0 autorefresh, never CTL_START",
+    "xnu_boots": "2026-11-27: XNU 8796 BONITO kernel boots to the md0 test init (PID 1 prints 'SWEET init: still alive'); cpus=1",
+    "ios_userland_tested": false
   },
   "live_device_tree": {
     "source": "official twrp-3.7.1_12-1-sargo.img (sha256 82133ef23effdc4787bc1f08a7854c96638b5d074421c226c02602630f231665, matches TeamWin) booted with fastboot boot; /sys/firmware/fdt and /proc/iomem kept under ignored research/sargo/",
@@ -141,9 +144,10 @@
     "Synaptics DSX wiring"
   ],
   "still_unverified": [
-    "ABL splash pixel format/stride as seen by the panel (UEFI writes 32 bpp, stride 4320; panel link is 24 bpp)",
-    "SDE_CTL0_START kickoff 0x0ae0201c refresh on this panel",
-    "XNU early boot on either phone"
+    "bonito (3a XL) behaviour with the same shim",
+    "eMMC/SDHCI driver (never built into a kernel)",
+    "SMP (cpus>1)",
+    "why a 1080x2220x4 white fill once left a thin black strip at the bottom"
   ],
   "twrp_boot_image_profile": {
     "header_version": 2,
@@ -152,5 +156,10 @@
     "arm64_image": "text_offset 0x80000, image_size 0x3a84000, flags 0xa",
     "prefooter_bytes": 51810304,
     "avb_partition_size": 67108864
+  },
+  "display": {
+    "layout": "1080x2220, 4 bytes/pixel, stride 4320, base 0x9c000000 (VIG0 via CTL0/LM0/PP0/INTF_1)",
+    "refresh": "PP0 autorefresh left on by ABL (PP_AUTOREFRESH_CONFIG 0x80000001); a CTL_START gives one frame then DSI FIFO underflows",
+    "do_not": "write SDE CTL0 START (0x0ae0201c); read registers of unstaged SSPPs"
   }
 }
