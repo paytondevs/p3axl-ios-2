@@ -8,8 +8,10 @@
 #
 # RESTORE.ipsw: iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw (the three
 # images are looked up in its BuildManifest.plist and unpacked to a temporary
-# directory). SIZE defaults to 16g. OUT.img is a raw image for
-#   fastboot flash userdata OUT.img       (replaces Android's data)
+# directory). SIZE defaults to 16g. OUT.img is the raw image; next to it the
+# script writes OUT.simg, the same image in Android sparse format, for
+#   fastboot flash userdata OUT.simg      (replaces Android's data)
+# (fastboot cannot flash a raw image this large: see tools/img2simg.py).
 #
 # Needs root: ownership (root, mobile 501, _logd 272, ...) must be written as
 # it is in the Apple images. Run it as yourself; it re-runs itself with sudo.
@@ -23,7 +25,7 @@
 # extended attributes (rsync -aH: owners, modes, times, symlinks, hard links).
 set -euo pipefail
 
-usage() { sed -n '2,13p' "$0" >&2; exit 2; }
+usage() { sed -n '2,14p' "$0" >&2; exit 2; }
 [[ $(uname) == Darwin ]] || { echo "error: macOS only; use tools/mkiosroot.sh on Linux" >&2; exit 1; }
 case $# in
 2|3) ipsw=$1 out=$2 size=${3:-16g} ;;
@@ -262,6 +264,10 @@ hdiutil detach "$dev" >/dev/null 2>&1
 devs=("${devs[@]:1}")
 [[ -z ${SUDO_UID:-} ]] || chown "$SUDO_UID:${SUDO_GID:-0}" "$out"
 echo "sha256 $(shasum -a 256 "$out" | cut -d' ' -f1)"
-ls -l "$out"
+simg=${out%.img}.simg
+rm -f "$simg"
+python3 "$tools/img2simg.py" "$out" "$simg"
+[[ -z ${SUDO_UID:-} ]] || chown "$SUDO_UID:${SUDO_GID:-0}" "$simg"
+ls -l "$out" "$simg"
 echo "done: $out"
-echo "flash (replaces Android's data partition):  fastboot flash userdata $out"
+echo "flash (replaces Android's data partition):  fastboot flash userdata $simg"

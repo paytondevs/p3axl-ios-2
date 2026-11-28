@@ -59,7 +59,7 @@
     "xnu_boots": "2026-11-27: XNU 8796 BONITO kernel boots to the md0 test init (PID 1 prints 'SWEET init: still alive'); cpus=1",
     "ios_userland_tested": false,
     "emmc": "2026-11-28: shim/emmc.c re-initialises the host ABL leaves reset (19.2 MHz, 8-bit, legacy timing); XNU bonito_sdhci.c finds userdata from the GPT (read path proven on hardware). Write path (emmcrw=1: CMD24/25, bounded to the partition) built locally 2026-11-28, kernel sha256 6ac2de87...4e05, NOT yet run on hardware",
-    "ios_root_builder": "tools/mkiosroot-macos.sh; unprivileged rehearsal on the real 16.7.16 (20H392) images passed 2026-11-28 (318k entries, 11 GiB, fsck OK); root run by the user pending",
+    "ios_root_builder": "tools/mkiosroot-macos.sh (root run by the user 2026-11-28: research/ios/ios16-root-20H392.img sha256 e8334e36949ea16aec9a1ed1cec346b4c35ba45aa90d2f5dbe4c21c8b6fa7485) + tools/img2simg.py (.simg expands to the same sha256); raw image could not be flashed by fastboot 37.0.1 ('Failed reading from userdata', host side)",
     "memory": "FDT <0x80000000 2G> + <0x1_00000000 0x7e2c0000>; iomem System RAM a1c11000-17e2bffff contiguous. Default XNU window 0xa6000000-0xf0000000 (proven with md0); --bigmem 0xa6000000-0x170000000 (3.16 GiB) built 2026-11-28, not booted",
     "keys": "sweet_keys.c started from the eMMC root init; PM660 PON power/volume-down expected to work (same SPMI arbiter addresses), untested",
     "local_kernel_build": "tools/xnu-relink.sh (relink against CI run 46113168717 objects); booted on hardware 2026-11-28"
