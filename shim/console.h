@@ -14,13 +14,12 @@
 #define FB_H_DEFAULT	2220		/* sargo; build with -DFB_H_DEFAULT=2160 for bonito */
 #endif
 /*
- * sargo, 2026-11-27: filling exactly 1080 x 2220 x 4 bytes of 0xff left a
- * black strip at the bottom, so a line is wider than 4320 bytes and the
- * splash is not 24 bpp (that would need only 7.2 MB). 4 bytes per pixel with
- * TWRP's 4352-byte pitch (1088 px, 64-byte aligned) is the best guess.
+ * sargo, read back from the staged pipe (VIG0) in lab v5, 2026-11-27:
+ * SRC_SIZE 0x08ac0438 (1080x2220), SRC0_ADDR 0x9c000000, YSTRIDE0 0x10e0
+ * (4320, no padding), SRC_FORMAT 0x000237ff (4 bytes per pixel).
  */
 #define FB_BPP_DEFAULT		4
-#define FB_STRIDE_DEFAULT	4352
+#define FB_STRIDE_DEFAULT	4320
 
 extern uintptr_t fb_base;
 extern uint32_t fb_w, fb_h, fb_stride, fb_bpp;
@@ -72,6 +71,7 @@ void con_fill_raw(uint64_t bytes, uint64_t v);	/* fill from 0x9c000000, format-a
 void con_hold_s(unsigned s);
 void con_clear(uint32_t bg);
 void con_skip(void);
+void con_set_row(int r);
 void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);
 /* label, then "a=xxxxxxxx b=xxxxxxxx" style pairs of 32-bit values */

@@ -394,56 +394,83 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Lab v5 (2026-11-27): find the scanout layout. Lab v4's single frame
-	 * showed ~21 sheared text lines (all reads returned) drawn at 32 bpp /
-	 * 4352, so that layout is wrong. Draw the same 3-line readout in several
-	 * candidate layouts, each in its own byte range from 0x9c000000; exactly
-	 * one copy should be readable and it names its layout. First copy uses
-	 * the layout the staged pipe reports. CPU1 makes the single kick at 7 s.
+	 * Lab v6 (2026-11-27). Layout now known (lab v5: VIG0, 1080x2220,
+	 * 0x9c000000, stride 4320, 32 bpp). Remaining blocker: only the first
+	 * CTL_START after ABL produces a frame. Frame 1 = readout of the display
+	 * state before any kick. Then six attempts at a second frame, each
+	 * writing "Vn ..." on the variant line first; the first variant whose
+	 * marker appears on the panel is the fix. "after" lines record state.
+	 *   V1 START again                      (control: expected nothing)
+	 *   V2 clear MDP top INTR/INTR2 + START
+	 *   V3 ack DSI0 INT_CTRL status bits + START
+	 *   V4 FLUSH VIG0|LM0|CTL|INTF1 only + START
+	 *   V5 PP0 tear check off + START       (frame without waiting for TE)
+	 *   V6 DSI0 CMD_MODE_MDP_SW_TRIGGER     (no START)
 	 */
-	con_kick_enabled = 0;
-	int64_t on = smc(PSCI_CPU_ON, 0x100, (uintptr_t)secondary_entry, 1);
-	uint32_t lm = rd32(0x0ae02000UL), ext2 = rd32(0x0ae02070UL);
-	static const uint32_t poff[5] = { 0x5000, 0x7000, 0x25000, 0x27000, 0x29000 };
-	uint32_t pst[5] = { lm & 7, (lm >> 3) & 7, (lm >> 18) & 7, (lm >> 21) & 7, ext2 & 0xf };
-	int pipe = -1;
-	uint32_t psz = 0, pad = 0, pstr = 0, pfm = 0;
-	for (int i = 0; i < 5 && pipe < 0; i++) {
-		if (!pst[i])
-			continue;
-		uintptr_t b = 0x0ae00000UL + poff[i];
-		pipe = i;
-		psz = rd32(b);
-		pad = rd32(b + 0x14);
-		pstr = rd32(b + 0x24);
-		pfm = rd32(b + 0x30);
+#define R(a) rd32(0x0ae00000UL + (a))
+#define D(a) rd32(0x0ae94000UL + (a))
+	con_clear(BLACK);
+	con_str("LAB6", "state before any kick");
+	con_hex2("CTL lm0", "", R(0x2000), "top=", R(0x2014));
+	con_hex2("CTL fl", "", R(0x2018), "st=", R(0x201c));
+	con_hex2("PP0 te", "", R(0x71000), "vs=", R(0x71004));
+	con_hex2("PP0 ht", "", R(0x71008), "wrc=", R(0x7100c));
+	con_hex2("PP0 vi", "", R(0x71010), "ic=", R(0x71014));
+	con_hex2("PP0 th", "", R(0x71018), "pos=", R(0x7101c));
+	uint32_t lc0 = R(0x7102c);
+	delay_ms(50);
+	con_hex2("PP0 lc", "", lc0, "50ms=", R(0x7102c));
+	con_hex2("PP0 olc", "", R(0x71028), "ar=", R(0x71030));
+	con_hex2("INT en", "", R(0x1010), "st=", R(0x1014));
+	con_hex2("INT2 en", "", R(0x1008), "st=", R(0x100c));
+	con_hex2("DSI ctl", "", D(0x004), "st=", D(0x008));
+	con_hex2("DSI mdp", "", D(0x040), "trig=", D(0x080));
+	con_hex2("DSI int", "", D(0x110), "mux=", D(0x084));
+	con_hex2("DSI clk", "", D(0x11c), "cst=", D(0x120));
+	con_hex2("DSI lane", "", D(0x0a4), "lctl=", D(0x0a8));
+	con_kick_now();					/* frame 1 */
+	delay_ms(1000);
+	con_str("AFTER1", "state 1 s after frame 1");
+	con_hex2("CTL fl", "", R(0x2018), "st=", R(0x201c));
+	uint32_t lc1 = R(0x7102c);
+	delay_ms(50);
+	con_hex2("PP0 lc", "", lc1, "50ms=", R(0x7102c));
+	con_hex2("INT st", "", R(0x1014), "st2=", R(0x100c));
+	con_hex2("DSI st", "", D(0x008), "int=", D(0x110));
+	for (int v = 1; v <= 6; v++) {
+		con_set_row(25 + v);
+		char lab[] = "V0";
+		lab[1] = '0' + v;
+		con_str(lab, v == 1 ? "START again: WORKED" :
+			     v == 2 ? "INTR clear+START: WORKED" :
+			     v == 3 ? "DSI ack+START: WORKED" :
+			     v == 4 ? "FLUSH 4 bits+START: WORKED" :
+			     v == 5 ? "TE off+START: WORKED" : "DSI MDP SW trig: WORKED");
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (v == 2) {
+			wr32(0x0ae01018UL, 0xffffffffU);
+			wr32(0x0ae0102cUL, 0xffffffffU);
+		} else if (v == 3) {
+			wr32(0x0ae94110UL, D(0x110) | 0x01010101U);
+		} else if (v == 4) {
+			wr32(0x0ae02018UL, (1U << 0) | (1U << 6) | (1U << 17) | (1U << 30));
+		} else if (v == 5) {
+			wr32(0x0ae71000UL, 0);
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (v == 6)
+			wr32(0x0ae94090UL, 1);
+		else
+			con_kick_now();
+		delay_ms(3000);
+		con_set_row(33 + v);
+		char al[] = "after0";
+		al[5] = '0' + v;
+		con_hex2(al, "lc=", R(0x7102c), "int=", R(0x1014));
 	}
-	uint32_t pbpp = ((pfm >> 9) & 3) + 1, pstride = pstr & 0xffff;
-	if (pipe < 0 || pstride < 1080 * 3 || pstride > 0x4000 || pbpp < 3)
-		pstride = 4352, pbpp = 4;	/* no usable report: repeat the v4 layout */
-	static const uint32_t cand[8][2] = {
-		{ 0, 0 }, { 4320, 4 }, { 4352, 4 }, { 4416, 4 }, { 4608, 4 }, { 3240, 3 }, { 3264, 3 }, { 8640, 4 },
-	};
-	uintptr_t base = 0x9c000000UL;
-	for (int k = 0; k < 8; k++) {
-		uint32_t st = k ? cand[k][0] : pstride, bp = k ? cand[k][1] : pbpp;
-		fb_base = base;
-		fb_stride = st;
-		fb_bpp = bp;
-		fb_w = 1080;
-		fb_h = 192;		/* 24 margin + 3 lines x 48 + 24 */
-		con_clear(BLACK);
-		char lab[] = "L0";
-		lab[1] = '0' + k;
-		con_hex2(lab, k ? "stride=" : "PIPE st=", st, "bpp=", bp);
-		con_hex2("", "sz=", psz, "ad=", pad);
-		con_hex2("", "str=", pstr, "fm=", pfm | ((uint32_t)pipe << 28) | ((uint32_t)on & 0xf) << 24);
-		base += ((uint64_t)st * fb_h + 63) & ~63UL;
-	}
-	delay_ms(10000);
-	if (!lab_kicked)
-		con_kick_now();		/* CPU1 never kicked */
-	delay_ms(15000);
+#undef R
+#undef D
+	delay_ms(2000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
 	smc(PSCI_SYSTEM_RESET, 0, 0, 0);

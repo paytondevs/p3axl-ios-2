@@ -251,6 +251,11 @@ void con_skip(void)
 	row++;
 }
 
+void con_set_row(int r)
+{
+	row = r;
+}
+
 void con_str(const char *label, const char *s)
 {
 	put_str(0, label, YELLOW);
