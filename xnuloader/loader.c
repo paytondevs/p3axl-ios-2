@@ -217,6 +217,50 @@ jump_to_kernel(uint64_t entry_pa, uint64_t boot_args_pa)
 
 extern char __ImageBase;
 
+#ifdef PROBE_STAGE
+/*
+ * Bring-up probe (build with -DPROBE_STAGE=1 for loader entry, 2 for just
+ * before the jump to XNU). A command-mode panel keeps showing its last frame
+ * whatever happens afterwards, so "frozen on the Google logo" says nothing.
+ * The probe gives a signal that does not depend on the display working:
+ * paint the splash buffer white, kick the panel every ~16 ms for 4 s, then
+ * power off with PSCI SYSTEM_OFF. Phone turns off => this stage ran; screen
+ * went white first => SDE_CTL0_START refreshes this panel.
+ */
+#define PROBE_FB_BASE  0x9C000000ULL
+#define PROBE_FB_BYTES (1080ULL * 2220ULL * 4ULL) /* covers 24 and 32 bpp, both phones */
+#define PSCI_SYSTEM_OFF 0x84000008ULL
+
+__attribute__((noreturn)) static void
+probe_signal(void)
+{
+	volatile uint64_t *fb = (volatile uint64_t *)(uintptr_t)PROBE_FB_BASE;
+	for (uint64_t i = 0; i < PROBE_FB_BYTES / 8; i++) {
+		fb[i] = ~0ULL;
+	}
+	flush_dcache(PROBE_FB_BASE, PROBE_FB_BASE + PROBE_FB_BYTES);
+
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	if (freq == 0) {
+		freq = 19200000;
+	}
+	uint64_t start = READ_SYSREG(CNTPCT_EL0);
+	while (READ_SYSREG(CNTPCT_EL0) - start < 4 * freq) {
+		kick_panel();
+		uint64_t t = READ_SYSREG(CNTPCT_EL0);
+		while (READ_SYSREG(CNTPCT_EL0) - t < freq / 64) {
+		}
+	}
+
+	register uint64_t x0 __asm__("x0") = PSCI_SYSTEM_OFF;
+	__asm__ volatile ("smc #0" : "+r" (x0) : : "x1", "x2", "x3", "memory");
+	__asm__ volatile ("hvc #0" : "+r" (x0) : : "x1", "x2", "x3", "memory");
+	for (;;) {
+		__asm__ volatile ("wfi");
+	}
+}
+#endif
+
 static const uint8_t *
 find_xnup_entry(const char *want_name, uint32_t *out_size)
 {
@@ -246,6 +290,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	(void)image;
 	ST = st;
 	BS = st->bs;
+#if defined(PROBE_STAGE) && PROBE_STAGE == 1
+	probe_signal();
+#endif
 
 	/* Disable UEFI and Qualcomm APSS watchdogs */
 	BS->set_watchdog_timer(0, 0, 0, NULL);
@@ -362,6 +409,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	flush_dcache(sp_now - 0x4000ULL, sp_now + 0x4000ULL);
 	kick_panel();
 
+#if defined(PROBE_STAGE) && PROBE_STAGE == 2
+	probe_signal();
+#endif
 	jump_to_kernel(entry_pa, ba_pa);
 	return 0;
 }

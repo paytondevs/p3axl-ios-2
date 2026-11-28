@@ -19,6 +19,12 @@
 # "match a known-good image" approach that got bonito's ABL to accept the shim.
 #
 # Output: shim/out/sargo-boot.img (boot with `fastboot boot`, never flash it).
+#
+# Overrides (used by uefi/sargo-probes.sh):
+#   SARGO_OUT=NAME.img      output file name in shim/out/
+#   SARGO_LOADER=FILE       loader.efi to put in the XNUP container
+#   SARGO_SHIM_CODE=FILE    raw code placed right after the 64-byte ARM64
+#                           header instead of BootShim + FD + XNUP
 # Works on macOS and Linux. Needs python3, lz4, git (first run only) and,
 # when RAMDISK is not given, clang that can target arm64-apple-ios.
 set -euo pipefail
@@ -32,7 +38,9 @@ CMDLINE=${3:-debug=0xc serial=3 cpus=1 rd=md0 -v keepsyms=1}
 KERNEL="$ROOT/xnu/out/kernel.development.bonito"
 PREBUILT="$ROOT/uefi/out/Image"
 FD="$ROOT/uefi/out/SILICIUM_UEFI.fd"
-LOADER="$ROOT/uefi/out/loader.efi"
+LOADER=${SARGO_LOADER:-$ROOT/uefi/out/loader.efi}
+SHIM_CODE=${SARGO_SHIM_CODE:-}
+OUT_NAME=${SARGO_OUT:-sargo-boot.img}
 # Expanded kernel length and pre-footer payload length of the accepted bonito
 # profile (TWRP-matched; docs/bonito/NOTES.md).
 IMAGE_LEN=51591192
@@ -91,25 +99,32 @@ python3 "$ROOT/tools/mkpayload.py" "$KERNEL" "$OUT/sargo.adt" "$WORK/sweetxnu.bi
 python3 "$ROOT/xnuloader/mkxnup.py" "$WORK/xnup.bin" "loader.efi=$LOADER" "sweetxnu=$WORK/sweetxnu.bin"
 
 # 3. ARM64 Image = BootShim + UEFI FD + XNUP, padded to the accepted length.
-python3 - "$PREBUILT" "$FD" "$WORK/xnup.bin" "$WORK/Image" "$IMAGE_LEN" <<'EOF'
+python3 - "$PREBUILT" "$FD" "$WORK/xnup.bin" "$WORK/Image" "$IMAGE_LEN" "$SHIM_CODE" <<'EOF'
 import sys
-prebuilt, fd, xnup, out, length = sys.argv[1:6]
+prebuilt, fd, xnup, out, length, shim_code = sys.argv[1:7]
 img, fd, xnup, length = open(prebuilt, 'rb').read(), open(fd, 'rb').read(), open(xnup, 'rb').read(), int(length)
 shim = img[:0xb0]
 assert shim[0x38:0x3c] == b'ARMd', 'prebuilt Image has no ARM64 header'
+# BootShim's code1 (offset 4) is `b 0x40`, so code at 0x40 runs first.
+assert shim[4:8] == bytes.fromhex('0f000014'), 'unexpected BootShim code1'
 assert img[0xb0:0xb0 + len(fd)] == fd, 'uefi/out/Image does not embed uefi/out/SILICIUM_UEFI.fd at 0xb0'
-blob = shim + fd + xnup
+if shim_code:
+    blob = shim[:0x40] + open(shim_code, 'rb').read()
+    print(f'Image: ARM64 header + {len(blob) - 0x40}-byte probe shim (no UEFI)')
+else:
+    blob = shim + fd + xnup
 # The XNUP container is copied to 0xF0000000; the memory map reserves 64 MiB.
 assert len(xnup) <= 0x4000000, f'XNUP container too big: {len(xnup):#x}'
 assert len(blob) <= length, f'Image {len(blob)} > {length} bytes'
 open(out, 'wb').write(blob + b'\0' * (length - len(blob)))
-print(f'Image: shim {len(shim)} + FD {len(fd)} + XNUP {len(xnup)} -> {length} bytes')
+if not shim_code:
+    print(f'Image: shim {len(shim)} + FD {len(fd)} + XNUP {len(xnup)} -> {length} bytes')
 EOF
 lz4 -f -q -B7 -BI --frame-crc "$WORK/Image" "$WORK/Image.lz4"
 lz4 -d -c -q "$WORK/Image.lz4" | cmp - "$WORK/Image"
 
 # 4. Boot header v2 with the donor's DTB, ramdisk, addresses and cmdline.
-IMG="$OUT/sargo-boot.img"
+IMG="$OUT/$OUT_NAME"
 python3 "$TOOLS/mkbootimg/mkbootimg.py" \
   --kernel "$WORK/Image.lz4" \
   --ramdisk "$WORK/donor/ramdisk" \
@@ -142,7 +157,7 @@ salt=$(sed -n 's/^ *Salt: *//p' "$WORK/donor-avb.txt" | head -1)
 python3 "$AVBTOOL" add_hash_footer --image "$IMG" --partition_name boot \
   --partition_size "$PARTITION_SIZE" --algorithm NONE --hash_algorithm sha256 \
   ${AVB_ARGS[@]+"${AVB_ARGS[@]}"}
-python3 "$AVBTOOL" info_image --image "$IMG" > "$OUT/sargo-boot-avb.txt"
+python3 "$AVBTOOL" info_image --image "$IMG" > "${IMG%.img}-avb.txt"
 
 echo "donor: $(basename "$DONOR") os $OS_VERSION / $OS_PATCH, ${#AVB_ARGS[@]} AVB args"
 echo "cmdline (XNU): $CMDLINE"
