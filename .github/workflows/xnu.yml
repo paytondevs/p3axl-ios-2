@@ -113,6 +113,11 @@ jobs:
         run: |
           mkdir -p out
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          # Needed (with kernel.*.link/) to relink the kernel locally after
+          # recompiling single files: tools/xnu-relink.sh
+          mkdir -p out/link-libs
+          cp dxb/fakeroot/usr/local/lib/kernel/*.a out/link-libs/ 2>/dev/null || true
+          ls -la out/link-libs || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
