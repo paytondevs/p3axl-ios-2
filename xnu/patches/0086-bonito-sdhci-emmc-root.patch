@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..833a031
+index 0000000..1288a1c
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,883 @@
+@@ -0,0 +1,898 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -69,6 +69,7 @@ index 0000000..833a031
 +extern void sweet_keys_init(void);
 +extern void sweet_sample_start(void);
 +extern void sweet_usb_probe(void);
++extern int hz;
 +
 +#define SDHCI_HC_BASE           0x007c4000UL
 +#define SDHCI_CQ_BASE           0x007c5000UL
@@ -881,6 +882,20 @@ index 0000000..833a031
 +	 */
 +	sweet_sample_start();
 +	sweet_usb_probe();
++	/*
++	 * sweetusbwait=N: hold the boot here for N seconds. The SWEET USB lines
++	 * are then the last thing on the console (nothing else runs before the
++	 * root is mounted) and the USB event thread keeps reporting, so the
++	 * screen can be photographed.
++	 */
++	uint32_t usbwait = 0;
++	if (PE_parse_boot_argn("sweetusbwait", &usbwait, sizeof(usbwait)) && usbwait > 0 && usbwait <= 300) {
++		static int usbwait_chan;
++		for (uint32_t left = usbwait; left > 0; left -= MIN(left, 10u)) {
++			printf("BONITO SDHCI: boot held for the SWEET USB lines above, %u s left (sweetusbwait)\n", left);
++			(void)tsleep(&usbwait_chan, PZERO, "usbwait", (int)(MIN(left, 10u) * (uint32_t)hz));
++		}
++	}
 +	return 0;
 +}
 +
