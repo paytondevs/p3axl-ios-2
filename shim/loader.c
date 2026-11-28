@@ -11,6 +11,7 @@
 #include "console.h"
 #include "fdt.h"
 #include "loader.h"
+#include "emmc.h"
 
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
@@ -75,6 +76,19 @@ static int magic_ok(const char *m)
 }
 
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
+
+/* Does the NUL-terminated boot-args string contain this exact substring? */
+static int has_word(const char *s, const char *w)
+{
+	for (; *s; s++) {
+		int i = 0;
+		while (w[i] && s[i] == w[i])
+			i++;
+		if (!w[i])
+			return 1;
+	}
+	return 0;
+}
 
 /*
  * ABL places the boot ramdisk (our payload) wherever it likes; on sargo it
@@ -192,6 +206,17 @@ const char *loader_boot(uintptr_t dtb)
 
 	uint64_t pa_of_va_base = p->phys_base - p->virt_base;	/* pa = va + this */
 	shim_stage(2);
+	/*
+	 * rd=emmcroot0: ABL leaves the eMMC host reset, and XNU's driver only
+	 * reads, so power the host up and identify the card here first.
+	 */
+	if (has_word(p->cmdline, "rd=emmcroot0")) {
+		const char *bad = emmc_bringup();
+		emmc_report();
+		shim_stage(bad ? 10 : 11);
+		if (bad)
+			return bad;
+	}
 	con_hex2("PHYS", "base=", p->phys_base, "size=", p->mem_size);
 	con_hex("VIRT", p->virt_base);
 	con_hex("ENTRY", p->entry_va);

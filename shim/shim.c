@@ -112,7 +112,8 @@ static void delay_ms(unsigned ms)
 static void __attribute__((noreturn)) reset(unsigned after_s)
 {
 	con_skip();
-	con_str("RESET", after_s > 40 ? "to fastboot in 60s" : after_s > 20 ? "to fastboot in 40s" : "to fastboot in 20s");
+	/* ABL on sargo ignores the IMEM fastboot reason: this lands in Android unless Vol-Down is held. */
+	con_str("RESET", after_s > 40 ? "reboot in 60s (hold Vol-Down)" : after_s > 20 ? "reboot in 40s (hold Vol-Down)" : "reboot in 20s (hold Vol-Down)");
 	delay_ms(after_s * 1000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");

@@ -24,14 +24,14 @@ CC="clang --target=aarch64-none-elf"
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-jump-tables -Wall -Wextra -DFB_H_DEFAULT=${FB_H_DEFAULT:-2220} ${SHIM_CFLAGS:-}"
 mkdir -p out/shim
 objs=()
-for f in start.S shim.c console.c mmu.c fdt.c loader.c; do
+for f in start.S shim.c console.c mmu.c fdt.c loader.c emmc.c; do
 	$CC $CFLAGS -c "$f" -o "out/shim/${f%.*}.o"
 	objs+=("out/shim/${f%.*}.o")
 done
 
 # The Image runs wherever ABL puts it with no relocation pass: refuse
 # absolute (R_AARCH64_ABS64) relocations in the C objects.
-python3 - out/shim/{shim,console,mmu,fdt,loader}.o <<'EOF'
+python3 - out/shim/{shim,console,mmu,fdt,loader,emmc}.o <<'EOF'
 import struct, sys
 bad = 0
 for path in sys.argv[1:]:

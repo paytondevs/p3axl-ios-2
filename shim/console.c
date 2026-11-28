@@ -291,10 +291,8 @@ void con_report(void)
 	char label[] = "SSPP0";
 	for (int i = 0; i < SDE_NUM_SSPP; i++) {
 		label[4] = '0' + i;
-		if (!sspp[i].stage) {
-			con_str(label, "not staged, not read");
-			continue;
-		}
+		if (!sspp[i].stage)
+			continue;	/* unstaged pipes are never read */
 		con_hex2(label, "size=", sspp[i].size, "addr=", sspp[i].addr);
 		con_hex2("", "strd=", sspp[i].ystride, "fmt=", sspp[i].format);
 	}
