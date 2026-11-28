@@ -235,12 +235,19 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigme
         # with this device_type and reads the canvas size from the node
         # (the presented iPhone X size, see SweetFramebuffer.cpp);
         # the kernel's AppleCLCD matches the compatible string.
+        # The canvas MUST be the size AppleCLCD presents (1125x2436 for every
+        # panel that fits inside it), not the panel size: with a 1080x2220
+        # canvas on sargo CoreAnimation tried to scale each frame to the
+        # display through AppleM2ScalerCSCDriver (CA::WindowServer::IOSurface::
+        # copy_iosurface), which does not exist here, and never swapped
+        # (boot 2026-11-28: backboardd looping on "IOServiceMatchingfailed
+        # for: AppleM2ScalerCSCDriver", no picture).
         node('disp0', [
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1080 if bonito else 1125)),
-            ('canvas-height', u32(fb_h if bonito else 2436)),
+            ('canvas-width', u32(max(fb_w, 1125))),
+            ('canvas-height', u32(max(fb_h, 2436))),
         ])])
 
     fbcon_props = [
