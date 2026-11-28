@@ -1,4 +1,5 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..decbfd0 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
@@ -6,45 +7,32 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/memdev.c			standard
  bsd/dev/sweet_ufs.c			standard
 +bsd/dev/bonito_sdhci.c			standard
- bsd/dev/mem.c				standard
- bsd/dev/munge.c 			optional config_requires_u32_munging
- bsd/dev/unix_startup.c			standard
-diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
---- a/iokit/bsddev/IOKitBSDInit.cpp
-+++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -768,6 +768,18 @@
- #if defined(ARM64_BOARD_CONFIG_SWEET)
- //
-+//	BONITO: root on eMMC partition via Qualcomm SDHCI (bsd/dev/bonito_sdhci.c)
-+//
-+	if (strcmp(rdBootVar, "emmcroot0") == 0) {
-+		extern int bonito_sdhci_rootdev(dev_t *dev);
-+		OSSafeReleaseNULL(matching);
-+		int sdhci_error = bonito_sdhci_rootdev(root);
-+		if (sdhci_error) {
-+			panic("IOFindBSDRoot: BONITO eMMC root %s unavailable: %d", rdBootVar, sdhci_error);
-+		}
-+		strlcpy(rootName, rdBootVar, rootNameSize);
-+		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
-+		*oflags = 0;
-+		goto iofrootx;
-+	}
-+
- //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
- //
- 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
+index 0000000..2e4aca3
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,485 @@
 +/*
-+ * Google Pixel 3a XL (bonito) eMMC SDHCI root device.
++ * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
-+ * Qualcomm SDHCI v5 host controller at 0x7c4000.
-+ * ABL leaves the eMMC initialized and running in HS400/HS200.
-+ * We reuse this controller state for polled block reads/writes to
-+ * the 'userdata' GPT partition.
++ * The bootloader leaves the Qualcomm SDHCI v5 host (hc_mem 0x7c4000) set up:
++ * card selected and in transfer state, bus width, HS200/HS400 timing and
++ * clocks all programmed. This driver reuses that state and only issues
++ * polled PIO reads (CMD17/CMD18 with Auto-CMD12), one command at a time
++ * under a mutex. It finds one GPT partition of the user area by name
++ * (boot-arg emmcroot=, default "userdata") and exposes it as the BSD disk
++ * emmcroot0 (remmcroot0) with 512-byte sectors. Root on it with
++ * rd=emmcroot0.
++ *
++ * Read-only: every write is refused with EROFS. Nothing here ever sends a
++ * write, erase or configuration command to the card.
++ *
++ * The host's command-queue engine (cmdq_mem 0x7c5000) must be disabled;
++ * if the bootloader left it enabled the driver refuses to touch the host.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -53,228 +41,490 @@ new file mode 100644
 +#include <sys/conf.h>
 +#include <sys/disk.h>
 +#include <sys/errno.h>
++#include <sys/fcntl.h>
 +#include <sys/proc.h>
 +#include <sys/uio.h>
 +#include <miscfs/devfs/devfs.h>
 +#include <kern/locks.h>
++#include <kern/clock.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
-+#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
 +
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
-+#define SDHCI_REG_BASE        0x007c4000UL
-+#define SDHCI_REG_SIZE        0x1000UL
++#define SDHCI_HC_BASE           0x007c4000UL
++#define SDHCI_CQ_BASE           0x007c5000UL
++#define SDHCI_MAP_SIZE          0x1000UL
 +
-+#define SDHCI_BLOCK_SIZE      0x04
-+#define SDHCI_BLOCK_COUNT     0x06
-+#define SDHCI_ARGUMENT        0x08
-+#define SDHCI_TRANSFER_MODE   0x0c
-+#define SDHCI_COMMAND         0x0e
-+#define SDHCI_RESPONSE_0      0x10
-+#define SDHCI_BUFFER_DATA     0x20
-+#define SDHCI_PRESENT_STATE   0x24
-+#define SDHCI_INT_STATUS      0x30
-+#define SDHCI_INT_ENABLE      0x34
++/* SD Host Controller Simplified Specification register map */
++#define SDHCI_BLOCK_SIZE        0x04    /* 16-bit */
++#define SDHCI_BLOCK_COUNT       0x06    /* 16-bit */
++#define SDHCI_ARGUMENT          0x08
++#define SDHCI_TRANSFER_MODE     0x0c    /* 16-bit */
++#define SDHCI_COMMAND           0x0e    /* 16-bit, writing it issues the command */
++#define SDHCI_RESPONSE          0x10
++#define SDHCI_BUFFER            0x20
++#define SDHCI_PRESENT_STATE     0x24
++#define SDHCI_SOFTWARE_RESET    0x2f    /* 8-bit */
++#define SDHCI_INT_STATUS        0x30    /* normal [15:0], error [31:16], write 1 to clear */
++#define SDHCI_INT_ENABLE        0x34    /* status enable (not interrupt signal enable) */
++#define SDHCI_CAPABILITIES      0x40
++#define SDHCI_HOST_VERSION      0xfe    /* 16-bit */
 +
-+#define SDHCI_CMD_RESP_MASK   0x03
-+#define SDHCI_CMD_CRC         0x08
-+#define SDHCI_CMD_INDEX       0x10
-+#define SDHCI_CMD_DATA        0x20
++#define TM_BLK_CNT_EN           (1u << 1)
++#define TM_AUTO_CMD12           (1u << 2)
++#define TM_READ                 (1u << 4)
++#define TM_MULTI                (1u << 5)
 +
-+static volatile uint8_t *sdhci_base = NULL;
-+static uint64_t userdata_start_lba = 0;
-+static uint64_t userdata_num_lba = 0;
-+static int sdhci_ready = 0;
++#define CMD_RESP_48             0x02
++#define CMD_CRC_CHECK           (1u << 3)
++#define CMD_INDEX_CHECK         (1u << 4)
++#define CMD_DATA                (1u << 5)
++#define CMD_READ(idx)           (uint16_t)(((idx) << 8) | CMD_DATA | CMD_INDEX_CHECK | CMD_CRC_CHECK | CMD_RESP_48)
 +
-+static inline uint16_t sdhci_r16(uint32_t off) {
-+	return *(volatile uint16_t *)(sdhci_base + off);
-+}
-+static inline uint32_t sdhci_r32(uint32_t off) {
-+	return *(volatile uint32_t *)(sdhci_base + off);
-+}
-+static inline void sdhci_w16(uint32_t off, uint16_t val) {
-+	*(volatile uint16_t *)(sdhci_base + off) = val;
-+}
-+static inline void sdhci_w32(uint32_t off, uint32_t val) {
-+	*(volatile uint32_t *)(sdhci_base + off) = val;
-+}
++#define PS_CMD_INHIBIT          (1u << 0)
++#define PS_DAT_INHIBIT          (1u << 1)
 +
-+static int sdhci_cmd(uint16_t cmd, uint32_t arg, uint32_t *resp)
++#define INT_CMD_COMPLETE        (1u << 0)
++#define INT_XFER_COMPLETE       (1u << 1)
++#define INT_BUF_READ_READY      (1u << 5)
++#define INT_ERROR               (1u << 15)
++#define INT_ERROR_MASK          0xffff0000u
++
++#define RESET_CMD               (1u << 1)
++#define RESET_DAT               (1u << 2)
++
++#define CQCFG                   0x08    /* cmdq_mem: bit 0 = command queueing enabled */
++
++/* R1 card status bits that mean the command failed */
++#define R1_ERRORS               0xfdf90000u
++
++#define EMMC_SECTOR             512u
++#define MAX_BLOCKS_PER_CMD      256u            /* 128 KiB */
++#define TIMEOUT_US              1000000u        /* per wait */
++
++static struct {
++	vm_offset_t hc;
++	uint64_t first_lba;     /* partition start, 512-byte LBA */
++	uint64_t nsectors;      /* partition length in 512-byte sectors */
++	uint32_t secsize;       /* logical block size presented to BSD */
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++	uint32_t last_error;    /* INT_STATUS of the last failed command */
++} es;
++
++static LCK_GRP_DECLARE(bonito_sdhci_grp, "bonito_sdhci");
++static LCK_MTX_DECLARE(bonito_sdhci_lock, &bonito_sdhci_grp);
++
++static inline uint32_t r32(uint32_t off) { return *(volatile uint32_t *)(es.hc + off); }
++static inline uint16_t r16(uint32_t off) { return *(volatile uint16_t *)(es.hc + off); }
++static inline uint8_t r8(uint32_t off) { return *(volatile uint8_t *)(es.hc + off); }
++static inline void w32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(es.hc + off) = v; }
++static inline void w16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(es.hc + off) = v; }
++static inline void w8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(es.hc + off) = v; }
++
++static void
++sdhci_reset_lines(void)
 +{
-+	uint32_t timeout = 100000;
-+	while ((sdhci_r32(SDHCI_PRESENT_STATE) & 1) && --timeout)
-+		;
-+	if (!timeout) return ETIMEDOUT;
-+
-+	sdhci_w32(SDHCI_INT_STATUS, 0xffffffff);
-+	sdhci_w32(SDHCI_ARGUMENT, arg);
-+	sdhci_w16(SDHCI_COMMAND, cmd);
-+
-+	timeout = 100000;
-+	while (!(sdhci_r32(SDHCI_INT_STATUS) & 1) && --timeout)
-+		;
-+	if (!timeout) return ETIMEDOUT;
-+
-+	if (resp) *resp = sdhci_r32(SDHCI_RESPONSE_0);
-+	return 0;
-+}
-+
-+static int sdhci_read_sector(uint64_t lba, void *buf)
-+{
-+	if (!sdhci_base) return ENODEV;
-+	sdhci_w16(SDHCI_BLOCK_SIZE, 512);
-+	sdhci_w16(SDHCI_BLOCK_COUNT, 1);
-+	sdhci_w16(SDHCI_TRANSFER_MODE, 0x0010); /* Read, single block */
-+
-+	int err = sdhci_cmd((17 << 8) | SDHCI_CMD_RESP_MASK | SDHCI_CMD_CRC | SDHCI_CMD_INDEX | SDHCI_CMD_DATA, (uint32_t)lba, NULL);
-+	if (err) return err;
-+
-+	uint32_t *dst = (uint32_t *)buf;
-+	for (int i = 0; i < 128; i++) {
-+		uint32_t timeout = 50000;
-+		while (!(sdhci_r32(SDHCI_PRESENT_STATE) & (1 << 11)) && --timeout)
-+			;
-+		if (!timeout) return ETIMEDOUT;
-+		dst[i] = sdhci_r32(SDHCI_BUFFER_DATA);
++	w8(SDHCI_SOFTWARE_RESET, RESET_CMD | RESET_DAT);
++	for (uint32_t us = 0; us < TIMEOUT_US && (r8(SDHCI_SOFTWARE_RESET) & (RESET_CMD | RESET_DAT)); us++) {
++		delay(1);
 +	}
-+	return 0;
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
 +}
 +
-+/* Read GPT partition table to locate userdata */
-+static int sdhci_parse_gpt(void)
++/* Wait until one of the bits in want is set in INT_STATUS; errors win. */
++static int
++sdhci_wait(uint32_t want)
 +{
-+	uint8_t sec[512];
-+	if (sdhci_read_sector(1, sec) != 0) return EIO;
-+	if (memcmp(sec, "EFI PART", 8) != 0) return EINVAL;
++	for (uint32_t us = 0; us < TIMEOUT_US; us++) {
++		uint32_t st = r32(SDHCI_INT_STATUS);
++		if (st & (INT_ERROR | INT_ERROR_MASK)) {
++			es.last_error = st;
++			return EIO;
++		}
++		if (st & want) {
++			return 0;
++		}
++		delay(1);
++	}
++	es.last_error = r32(SDHCI_INT_STATUS);
++	return ETIMEDOUT;
++}
 +
-+	uint32_t num_parts = *(uint32_t *)(sec + 80);
-+	uint32_t part_size = *(uint32_t *)(sec + 84);
-+	uint64_t part_lba = *(uint64_t *)(sec + 72);
++/* Read nblk 512-byte sectors starting at lba into dst (any alignment). */
++static int
++sdhci_read(uint64_t lba, uint32_t nblk, uint8_t *dst)
++{
++	int error;
++	uint32_t us;
 +
-+	for (uint32_t i = 0; i < num_parts && i < 128; i++) {
-+		uint64_t cur_lba = part_lba + (i * part_size) / 512;
-+		uint32_t off = (i * part_size) % 512;
-+		if (sdhci_read_sector(cur_lba, sec) != 0) break;
++	if (nblk == 0 || nblk > MAX_BLOCKS_PER_CMD || lba > 0xffffffffULL) {
++		return EINVAL;
++	}
++	for (us = 0; us < TIMEOUT_US && (r32(SDHCI_PRESENT_STATE) & (PS_CMD_INHIBIT | PS_DAT_INHIBIT)); us++) {
++		delay(1);
++	}
++	if (us == TIMEOUT_US) {
++		es.last_error = r32(SDHCI_PRESENT_STATE);
++		sdhci_reset_lines();
++		return EBUSY;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	w16(SDHCI_BLOCK_SIZE, EMMC_SECTOR);
++	w16(SDHCI_BLOCK_COUNT, (uint16_t)nblk);
++	w32(SDHCI_ARGUMENT, (uint32_t)lba);     /* high-capacity eMMC: sector address */
++	w16(SDHCI_TRANSFER_MODE, nblk > 1 ? (TM_READ | TM_MULTI | TM_BLK_CNT_EN | TM_AUTO_CMD12) : TM_READ);
++	w16(SDHCI_COMMAND, nblk > 1 ? CMD_READ(18) : CMD_READ(17));
 +
-+		uint8_t *entry = sec + off;
-+		uint16_t *name = (uint16_t *)(entry + 56);
-+		char name_ascii[36];
-+		for (int c = 0; c < 35 && name[c]; c++) name_ascii[c] = (char)name[c];
-+		name_ascii[35] = 0;
++	error = sdhci_wait(INT_CMD_COMPLETE);
++	if (error) {
++		goto fail;
++	}
++	w32(SDHCI_INT_STATUS, INT_CMD_COMPLETE);
++	if (r32(SDHCI_RESPONSE) & R1_ERRORS) {
++		es.last_error = r32(SDHCI_RESPONSE);
++		error = EIO;
++		goto fail;
++	}
++	for (uint32_t b = 0; b < nblk; b++) {
++		error = sdhci_wait(INT_BUF_READ_READY);
++		if (error) {
++			goto fail;
++		}
++		w32(SDHCI_INT_STATUS, INT_BUF_READ_READY);
++		uint8_t *out = dst + (size_t)b * EMMC_SECTOR;
++		for (uint32_t i = 0; i < EMMC_SECTOR / 4; i++) {
++			uint32_t v = r32(SDHCI_BUFFER);
++			memcpy(out + 4 * i, &v, 4);
++		}
++	}
++	error = sdhci_wait(INT_XFER_COMPLETE);
++	if (error) {
++		goto fail;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	return 0;
 +
-+		if (strcmp(name_ascii, "userdata") == 0) {
-+			userdata_start_lba = *(uint64_t *)(entry + 32);
-+			userdata_num_lba = *(uint64_t *)(entry + 40) - userdata_start_lba + 1;
-+			kprintf("BONITO SDHCI: userdata partition at LBA 0x%llx (size %llu sectors)\n",
-+				userdata_start_lba, userdata_num_lba);
++fail:
++	printf("BONITO SDHCI: read lba 0x%llx x%u failed (%d), status 0x%08x\n",
++	    lba, nblk, error, es.last_error);
++	sdhci_reset_lines();
++	return error;
++}
++
++/* Primary GPT of the user area; entries are 128 bytes, names UTF-16LE. */
++static int
++sdhci_find_partition(const char *want)
++{
++	static uint8_t sec[32 * EMMC_SECTOR];
++	int error = sdhci_read(1, 1, sec);
++	if (error) {
++		return error;
++	}
++	if (memcmp(sec, "EFI PART", 8) != 0) {
++		printf("BONITO SDHCI: no GPT header at LBA 1\n");
++		return EINVAL;
++	}
++	uint64_t entries_lba, entry;
++	uint32_t nentries, entsize;
++	memcpy(&entries_lba, sec + 72, 8);
++	memcpy(&nentries, sec + 80, 4);
++	memcpy(&entsize, sec + 84, 4);
++	if (entsize != 128 || nentries == 0 || nentries > 256) {
++		printf("BONITO SDHCI: unexpected GPT layout (%u entries of %u bytes)\n", nentries, entsize);
++		return EINVAL;
++	}
++	for (uint32_t base = 0; base < nentries; base += 32 * EMMC_SECTOR / 128) {
++		uint32_t nsec = MIN(32u, (nentries - base) * 128 / EMMC_SECTOR + 1);
++		error = sdhci_read(entries_lba + base * 128 / EMMC_SECTOR, nsec, sec);
++		if (error) {
++			return error;
++		}
++		for (uint32_t i = 0; i < 32 * EMMC_SECTOR / 128 && base + i < nentries; i++) {
++			const uint8_t *e = sec + i * 128;
++			char name[37];
++			uint32_t c;
++			for (c = 0; c < 36; c++) {
++				uint16_t ch;
++				memcpy(&ch, e + 56 + 2 * c, 2);
++				if (ch == 0) {
++					break;
++				}
++				name[c] = (ch < 0x80) ? (char)ch : '?';
++			}
++			name[c] = 0;
++			if (strcmp(name, want) != 0) {
++				continue;
++			}
++			uint64_t last;
++			memcpy(&entry, e + 32, 8);
++			memcpy(&last, e + 40, 8);
++			if (last < entry) {
++				return EINVAL;
++			}
++			es.first_lba = entry;
++			es.nsectors = last - entry + 1;
 +			return 0;
 +		}
 +	}
++	printf("BONITO SDHCI: no GPT partition named \"%s\"\n", want);
 +	return ENOENT;
 +}
 +
-+static int bonito_sdhci_open(dev_t dev, int flags, int devtype, struct proc *p)
++static int
++bonito_sdhci_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 +{
-+	return sdhci_ready ? 0 : ENODEV;
++	if (!es.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
 +}
 +
-+static int bonito_sdhci_close(dev_t dev, int flags, int devtype, struct proc *p)
++static int
++bonito_sdhci_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 +{
 +	return 0;
 +}
 +
-+static void bonito_sdhci_strategy(struct buf *bp)
++static void
++bonito_sdhci_strategy(buf_t bp)
 +{
-+	if (!sdhci_ready) {
-+		buf_seterror(bp, ENODEV);
-+		buf_biodone(bp);
-+		return;
-+	}
-+
-+	uint64_t blk = buf_blkno(bp);
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * es.secsize;
 +	uint32_t count = buf_count(bp);
-+	uintptr_t data = (uintptr_t)buf_dataptr(bp);
++	uint64_t part_bytes = es.nsectors * EMMC_SECTOR;
 +
-+	if (buf_flags(bp) & B_READ) {
-+		uint32_t nsec = count / 512;
-+		for (uint32_t i = 0; i < nsec; i++) {
-+			int err = sdhci_read_sector(userdata_start_lba + blk + i, (void *)(data + i * 512));
-+			if (err) {
-+				buf_seterror(bp, err);
-+				buf_biodone(bp);
-+				return;
-+			}
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off || (off % EMMC_SECTOR) || (count % EMMC_SECTOR)) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&bonito_sdhci_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint32_t nblk = MIN((count - done) / EMMC_SECTOR, MAX_BLOCKS_PER_CMD);
++		error = sdhci_read(es.first_lba + (off + done) / EMMC_SECTOR, nblk, (uint8_t *)vaddr + done);
++		if (error) {
++			break;
 +		}
-+		buf_setresid(bp, 0);
-+	} else {
-+		buf_setresid(bp, count);
++		done += nblk * EMMC_SECTOR;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&bonito_sdhci_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
 +	}
 +	buf_biodone(bp);
 +}
 +
-+static int bonito_sdhci_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++static int
++bonito_sdhci_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
 +{
-+	if (cmd == DKIOCGETBLOCKSIZE) {
-+		*(uint32_t *)data = 512;
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = es.secsize;
 +		return 0;
-+	}
-+	if (cmd == DKIOCGETBLOCKCOUNT) {
-+		*(uint64_t *)data = userdata_num_lba;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > 4096 || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		es.secsize = *f;
 +		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = EMMC_SECTOR;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = es.nsectors * EMMC_SECTOR / es.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = MAX_BLOCKS_PER_CMD * EMMC_SECTOR / es.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
 +	}
-+	return ENOTTY;
 +}
 +
-+static struct bdevsw bonito_sdhci_bdevsw = {
-+	.d_open = bonito_sdhci_open,
-+	.d_close = bonito_sdhci_close,
-+	.d_strategy = bonito_sdhci_strategy,
-+	.d_ioctl = bonito_sdhci_ioctl,
-+	.d_dump = eno_dump,
-+	.d_psize = eno_psize,
-+	.d_type = D_DISK,
-+};
-+
-+static struct cdevsw bonito_sdhci_cdevsw = {
-+	.d_open = bonito_sdhci_open,
-+	.d_close = bonito_sdhci_close,
-+	.d_read = rawread,
-+	.d_write = rawwrite,
-+	.d_ioctl = bonito_sdhci_ioctl,
-+	.d_stop = eno_stop,
-+	.d_reset = eno_reset,
-+	.d_ttys = NULL,
-+	.d_select = eno_select,
-+	.d_mmap = eno_mmap,
-+	.d_strategy = bonito_sdhci_strategy,
-+	.d_type = D_DISK,
-+};
-+
-+static int sdhci_major = 32;
-+
-+int bonito_sdhci_rootdev(dev_t *dev)
++static int
++bonito_sdhci_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
 +{
-+	if (sdhci_ready) {
-+		*dev = makedev(sdhci_major, 0);
-+		return 0;
++	return bonito_sdhci_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++bonito_sdhci_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return bonito_sdhci_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++bonito_sdhci_psize(__unused dev_t dev)
++{
++	return es.ready ? (int)MIN(es.nsectors * EMMC_SECTOR / es.secsize, INT_MAX) : -1;
++}
++
++static int
++bonito_sdhci_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(bonito_sdhci_strategy, NULL, dev, B_READ, minphys, uio, (int)es.secsize);
++}
++
++static int
++bonito_sdhci_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw bonito_sdhci_bdevsw = {
++	.d_open     = bonito_sdhci_open,
++	.d_close    = bonito_sdhci_close,
++	.d_strategy = bonito_sdhci_strategy,
++	.d_ioctl    = bonito_sdhci_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = bonito_sdhci_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw bonito_sdhci_cdevsw = {
++	.d_open       = bonito_sdhci_open,
++	.d_close      = bonito_sdhci_close,
++	.d_read       = bonito_sdhci_read,
++	.d_write      = bonito_sdhci_write,
++	.d_ioctl      = bonito_sdhci_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++bonito_sdhci_init(void)
++{
++	char want[64] = "userdata";
++	int error;
++
++	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	es.hc = ml_io_map(SDHCI_HC_BASE, SDHCI_MAP_SIZE);
++	vm_offset_t cq = ml_io_map(SDHCI_CQ_BASE, SDHCI_MAP_SIZE);
++	if (es.hc == 0 || cq == 0) {
++		return ENOMEM;
++	}
++	uint32_t cqcfg = *(volatile uint32_t *)(cq + CQCFG);
++	printf("BONITO SDHCI: host version 0x%04x, caps 0x%08x, present 0x%08x, cqcfg 0x%08x\n",
++	    r16(SDHCI_HOST_VERSION), r32(SDHCI_CAPABILITIES), r32(SDHCI_PRESENT_STATE), cqcfg);
++	if (cqcfg & 1) {
++		printf("BONITO SDHCI: command queueing left enabled by the bootloader; not touching the host\n");
++		return EBUSY;
++	}
++	/* Status bits only latch when enabled; also enable all error bits. */
++	w32(SDHCI_INT_ENABLE, r32(SDHCI_INT_ENABLE) | INT_CMD_COMPLETE | INT_XFER_COMPLETE |
++	    INT_BUF_READ_READY | INT_ERROR_MASK);
++	es.secsize = EMMC_SECTOR;
++
++	lck_mtx_lock(&bonito_sdhci_lock);
++	error = sdhci_find_partition(want);
++	lck_mtx_unlock(&bonito_sdhci_lock);
++	if (error) {
++		return error;
 +	}
 +
-+	sdhci_base = (volatile uint8_t *)ml_io_map(SDHCI_REG_BASE, SDHCI_REG_SIZE);
-+	if (!sdhci_base) return ENOMEM;
-+
-+	kprintf("BONITO SDHCI: mapped host at VA %p\n", sdhci_base);
-+	if (sdhci_parse_gpt() != 0) {
-+		kprintf("BONITO SDHCI: failed to locate userdata partition\n");
-+		return ENOENT;
++	es.bmajor = bdevsw_add(-1, &bonito_sdhci_bdevsw);
++	if (es.bmajor < 0) {
++		return ENXIO;
 +	}
-+
-+	bdevsw_add(sdhci_major, &bonito_sdhci_bdevsw);
-+	cdevsw_add(sdhci_major, &bonito_sdhci_cdevsw);
-+	devfs_make_node(makedev(sdhci_major, 0), DEVFS_CHAR, 0, 0, 0640, "remmcroot0");
-+	devfs_make_node(makedev(sdhci_major, 0), DEVFS_BLOCK, 0, 0, 0640, "emmcroot0");
-+	sdhci_ready = 1;
-+	*dev = makedev(sdhci_major, 0);
++	es.cmajor = cdevsw_add_with_bdev(-1, &bonito_sdhci_cdevsw, es.bmajor);
++	if (es.cmajor < 0) {
++		return ENXIO;
++	}
++	es.bdev = makedev(es.bmajor, 0);
++	devfs_make_node(es.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++	devfs_make_node(makedev(es.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	es.ready = true;
++	printf("BONITO SDHCI: \"%s\" at LBA 0x%llx, %llu MiB, read-only\n",
++	    want, es.first_lba, es.nsectors * EMMC_SECTOR >> 20);
 +	return 0;
 +}
-+#endif
++
++int bonito_sdhci_rootdev(dev_t *dev);
++
++int
++bonito_sdhci_rootdev(dev_t *dev)
++{
++	if (!es.ready) {
++		int error = bonito_sdhci_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = es.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..63bdf6b 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -782,6 +782,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		*oflags = 0;
+ 		goto iofrootx;
+ 	}
++//
++//	SDM670 (sargo/bonito): read-only root on a GPT partition of the internal
++//	eMMC (bsd/dev/bonito_sdhci.c)
++//
++	if (strcmp(rdBootVar, "emmcroot0") == 0) {
++		extern int bonito_sdhci_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = bonito_sdhci_rootdev(root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
+ #endif
+ 
+ //
