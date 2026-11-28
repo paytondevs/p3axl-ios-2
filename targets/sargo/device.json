@@ -53,11 +53,13 @@
     "boot_image_built_with_real_donor": true,
     "fastboot_boot_tested": true,
     "partitions_flashed_or_erased_by_host": false,
-    "primary_blocker": "no eMMC root driver in the built kernel (patches 0085/0086 skipped by CI as corrupt); no iOS root image yet; no touch/keys drivers for this board",
+    "primary_blocker": "no iOS root image on userdata yet (needs the iPhone X 16.7 IPSW and an explicit OK to overwrite userdata); eMMC driver is read-only; no touch/keys drivers for this board",
     "boot_image": "shim/out/sargo-shim-boot.img sha256 b353257ab3ac69619bdacb2d0508e16a70bfd1d614d07c9e0dad46c30a1fd643 (commit 09b3358)",
     "boot_path": "direct-boot shim (shim/build.sh), no UEFI; display via ABL's PP0 autorefresh, never CTL_START",
     "xnu_boots": "2026-11-27: XNU 8796 BONITO kernel boots to the md0 test init (PID 1 prints 'SWEET init: still alive'); cpus=1",
-    "ios_userland_tested": false
+    "ios_userland_tested": false,
+    "emmc": "2026-11-28: shim/emmc.c re-initialises the host ABL leaves reset (19.2 MHz, 8-bit, legacy timing); XNU bonito_sdhci.c (read-only) finds userdata from the GPT",
+    "local_kernel_build": "tools/xnu-relink.sh (relink against CI run 46113168717 objects); booted on hardware 2026-11-28"
   },
   "live_device_tree": {
     "source": "official twrp-3.7.1_12-1-sargo.img (sha256 82133ef23effdc4787bc1f08a7854c96638b5d074421c226c02602630f231665, matches TeamWin) booted with fastboot boot; /sys/firmware/fdt and /proc/iomem kept under ignored research/sargo/",
