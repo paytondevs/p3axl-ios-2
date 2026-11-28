@@ -381,38 +381,24 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Refresh lab v2 (2026-11-27). Lab v1: after the first CTL_START no
-	 * frame reached the panel, START or FLUSH+START alike; code stayed alive.
-	 * Try SDE ping-pong autorefresh (Linux sde_hw_pingpong setup_autorefresh:
-	 * PP_AUTOREFRESH_CONFIG @ +0x30 = BIT(31) | frame_count): the pipeline
-	 * then re-fetches and sends a frame every panel TE on its own. Writes
-	 * only; no register reads (an unclocked read hung shim v1).
-	 *   0-3 s   white, START                (known to work)
-	 *           PP0 autorefresh on, START
-	 *   3-6 s   black, no kick   -> black: PP0 autorefresh works
-	 *   6-9 s   white, no kick
-	 *           PP1 autorefresh on, START
-	 *   9-12 s  black, no kick   -> black only now: it is PP1
-	 *   12-15 s white, no kick
-	 * then reboot (ABL ignores the IMEM fastboot reason: comes back in Android).
+	 * Refresh lab v3 (2026-11-27). v1: no refresh after the first CTL_START
+	 * (START or FLUSH+START, first retry at 3 s). v2: PP0/PP1 autorefresh at
+	 * 3 s/9 s did nothing either. Is it "only the first START" or "only
+	 * shortly after ABL's handoff"? Flash the top quarter (4 MiB) black/white
+	 * every ~250 ms right away, then at ~5 s draw a text screen with the
+	 * 32 bpp / 4352 defaults (also a format check), reboot at ~12 s.
 	 */
-	con_fill_raw(0x1000000, ~0ULL);
-	con_kick();
-	con_hold_s(3);
-	wr32(0x0ae71030UL, 0x80000001U);	/* PP0 */
-	__asm__ volatile("dsb sy" ::: "memory");
-	con_kick();
-	con_fill_raw(0x1000000, 0);
-	con_hold_s(3);
-	con_fill_raw(0x1000000, ~0ULL);
-	con_hold_s(3);
-	wr32(0x0ae71830UL, 0x80000001U);	/* PP1 */
-	__asm__ volatile("dsb sy" ::: "memory");
-	con_kick();
-	con_fill_raw(0x1000000, 0);
-	con_hold_s(3);
-	con_fill_raw(0x1000000, ~0ULL);
-	con_hold_s(3);
+	for (int i = 0; i < 8; i++) {
+		con_fill_raw(0x400000, (i & 1) ? 0 : ~0ULL);
+		con_kick();
+		delay_ms(230);
+	}
+	delay_ms(2500);
+	con_clear(BLACK);
+	con_str("LAB3", "text at ~5 s after handoff");
+	con_str("FORMAT", "32 bpp, stride 4352 (default)");
+	con_str("ABCDEFG", "0123456789 the quick brown fox");
+	con_hold_s(7);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
 	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
