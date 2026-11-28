@@ -91,13 +91,16 @@ static int has_word(const char *s, const char *w)
 }
 
 /*
- * ABL places the boot ramdisk (our payload) wherever it likes; on sargo it
- * is 0xb0000000, inside the XNU window 0xa6000000-0xf0000000. Move it to
- * free RAM above the window first (the 64 MiB the UEFI path also used for
- * its XNUP container; outside the window and below the top of RAM).
+ * ABL places the boot ramdisk (our payload) wherever it likes; on sargo a
+ * 30 MB one lands at 0xb0000000, inside the XNU window. Move it to free RAM
+ * right above the window first: 0xf0000000 for the default window (the
+ * 64 MiB the UEFI path also used for its XNUP container), 0x1_70000000 for
+ * tools/mkadt.py --bigmem. Both are below the top of RAM (0x1_7e2c0000) by
+ * more than PAYLOAD_RELOC_MAX; the shim runs with the MMU off, so addresses
+ * above 4G need nothing special.
  */
-#define PAYLOAD_RELOC_BASE	0xf0000000UL
 #define PAYLOAD_RELOC_MAX	0x4000000UL
+#define RAM_TOP			0x17e2c0000UL
 
 static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
 static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
@@ -225,12 +228,13 @@ const char *loader_boot(uintptr_t dtb)
 	uint64_t win_lo = p->phys_base, win_hi = p->phys_base + p->mem_size + 0x100000;
 	if (rd_end > win_lo && rd_start < win_hi) {
 		uint64_t n = rd_end - rd_start;
-		if (n > PAYLOAD_RELOC_MAX || PAYLOAD_RELOC_BASE < win_hi)
+		uint64_t reloc = (win_hi + 0x1fffffUL) & ~0x1fffffUL;
+		if (n > PAYLOAD_RELOC_MAX || reloc + PAYLOAD_RELOC_MAX > RAM_TOP)
 			return "ramdisk overlaps kernel memory";
-		con_hex2("MOVE", "from=", rd_start, "to=", PAYLOAD_RELOC_BASE);
-		copy64(PAYLOAD_RELOC_BASE, rd_start, n);
-		rd_start = PAYLOAD_RELOC_BASE;
-		rd_end = PAYLOAD_RELOC_BASE + n;
+		con_hex2("MOVE", "from=", rd_start, "to=", reloc);
+		copy64(reloc, rd_start, n);
+		rd_start = reloc;
+		rd_end = reloc + n;
 		p = (const struct payload *)rd_start;
 	}
 

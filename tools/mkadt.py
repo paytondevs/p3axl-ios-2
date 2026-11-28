@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from a live FDT or the selected emulator profile. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo]
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo [--bigmem]]
 
 --sargo is the Pixel 3a (non-XL): same SDM670 board, RAM map, eMMC host and
 Synaptics touch as bonito, but a 1080x2220 panel. It runs the same BONITO
@@ -36,6 +36,14 @@ HIGH_MEM_SIZE = 0xfcc00000
 BONITO_PHYS_BASE = 0xa6000000
 BONITO_MEM_END = 0xf0000000
 BONITO_MEM_SIZE = BONITO_MEM_END - BONITO_PHYS_BASE
+# --sargo --bigmem: sargo's live /proc/iomem has ONE System RAM segment
+# 0xa1c11000-0x17e2bffff (FDT memory: <0x80000000 2G> + <0x1_00000000
+# 0x7e2c0000>, contiguous across 4G; every fixed reserved-memory region ends
+# below 0xa1c11000). Use it from the bonito base up to 0x1_70000000 (3.16 GiB
+# instead of 1.16 GiB); the ~226 MiB above stay free for the shim to move the
+# payload to (shim/loader.c). Unproven until booted: unknown TZ/XPU protection
+# would show as an instant reset, then fall back to the default window.
+SARGO_BIG_MEM_END = 0x170000000
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
 
@@ -95,7 +103,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False):
+def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigmem=False):
     """Generate a Sweet, QEMU, highmem-Sweet, or experimental Bonito ADT.
 
     The Bonito profile uses the BONITO machine configuration. Several shared
@@ -106,7 +114,10 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False):
         raise ValueError('--qemu, --highmem, --bonito and --sargo are mutually exclusive')
     # sargo is the bonito board with a taller panel; reuse every bonito branch.
     bonito = bonito or sargo
+    if bigmem and not sargo:
+        raise ValueError('--bigmem needs --sargo')
     phys_base, mem_size = (
+        (BONITO_PHYS_BASE, SARGO_BIG_MEM_END - BONITO_PHYS_BASE) if bigmem else
         (BONITO_PHYS_BASE, BONITO_MEM_SIZE) if bonito else
         (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else
         (PHYS_BASE, MEM_SIZE)
@@ -303,9 +314,10 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        raise SystemExit('usage: mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo]')
+        raise SystemExit('usage: mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo [--bigmem]]')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 bonito='--bonito' in sys.argv, sargo='--sargo' in sys.argv)
+                 bonito='--bonito' in sys.argv, sargo='--sargo' in sys.argv,
+                 bigmem='--bigmem' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

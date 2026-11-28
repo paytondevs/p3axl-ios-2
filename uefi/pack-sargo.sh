@@ -27,6 +27,7 @@
 #                           header instead of BootShim + FD + XNUP
 #   SARGO_KERNEL=FILE       XNU kernel to pack (default xnu/out/, the CI build;
 #                           xnu/out-local/ is tools/xnu-relink.sh's output)
+#   SARGO_ADT_FLAGS=--bigmem   extra tools/mkadt.py flags (XNU memory window)
 #   SARGO_SHIM_IMAGE=FILE   a complete ARM64 Image (shim/build.sh: the
 #                           restored direct-boot shim) used as the kernel;
 #                           the SWEETXNU payload becomes the boot ramdisk
@@ -92,7 +93,9 @@ PATCH_ARGS=()
 [ "$OS_PATCH" != none ] && PATCH_ARGS=(--os_patch_level "$OS_PATCH")
 
 # 2. sargo ADT and the SWEETXNU payload (pre-rebased kernel + ADT + md0 RAM disk).
-python3 "$ROOT/tools/mkadt.py" "$OUT/sargo.adt" --sargo
+# SARGO_ADT_FLAGS=--bigmem: 3.16 GiB for XNU instead of 1.16 GiB (tools/mkadt.py).
+# shellcheck disable=SC2086
+python3 "$ROOT/tools/mkadt.py" "$OUT/sargo.adt" --sargo ${SARGO_ADT_FLAGS:-}
 if [ -z "$RAMDISK" ]; then
   RAMDISK="$OUT/ramdisk-init.img"
   if [ ! -f "$RAMDISK" ]; then
