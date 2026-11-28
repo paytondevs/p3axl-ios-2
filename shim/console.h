@@ -13,11 +13,18 @@
 #ifndef FB_H_DEFAULT
 #define FB_H_DEFAULT	2220		/* sargo; build with -DFB_H_DEFAULT=2160 for bonito */
 #endif
-#define FB_BPP_DEFAULT	3		/* 24-bpp RGB888, upstream's bonito guess */
+/*
+ * sargo, 2026-11-27: filling exactly 1080 x 2220 x 4 bytes of 0xff left a
+ * black strip at the bottom, so a line is wider than 4320 bytes and the
+ * splash is not 24 bpp (that would need only 7.2 MB). 4 bytes per pixel with
+ * TWRP's 4352-byte pitch (1088 px, 64-byte aligned) is the best guess.
+ */
+#define FB_BPP_DEFAULT		4
+#define FB_STRIDE_DEFAULT	4352
 
 extern uintptr_t fb_base;
 extern uint32_t fb_w, fb_h, fb_stride, fb_bpp;
-extern int fb_detected;			/* 1 = geometry read from an SDE pipe */
+extern int fb_detected;	/* 0 = defaults, 1 = pipe fetches the splash, 2 = pipe geometry, base assumed */
 
 /* Kept for the loader and older code: now runtime values. */
 #define FB_BASE		fb_base
@@ -35,18 +42,26 @@ extern int fb_detected;			/* 1 = geometry read from an SDE pipe */
 
 /* SDM670 SDE: MDP at 0x0ae00000, CTL0 START, the five source pipes. */
 #define SDE_MDP_BASE	0x0ae00000UL
-#define SDE_CTL0_START	0x0ae0201cUL
+#define SDE_CTL0_BASE	0x0ae02000UL
+#define SDE_CTL0_START	(SDE_CTL0_BASE + 0x1c)
 #define SDE_NUM_SSPP	5
 
 struct sspp_state {
-	uint32_t off, size, addr, ystride, format;
+	uint32_t off, stage, size, addr, ystride, format;
 };
 extern struct sspp_state sspp[SDE_NUM_SSPP];
+/* CTL0 LAYER(LM0), LAYER(LM1), TOP, LAYER_EXT(LM0), LAYER_EXT2(LM0) */
+extern uint32_t ctl0_regs[5];
 
 /*
- * Paint the whole splash region white and refresh (format-agnostic "alive"
- * marker, like probe 1), then read the SDE source pipes and pick the
- * geometry. Must run before anything else draws.
+ * Paint 16 MiB of the splash region white and refresh (format-agnostic
+ * "alive" marker, like probe 1), then read CTL0's layer-mixer staging and
+ * only the source pipes it stages, and pick the geometry. Reading an SSPP
+ * that ABL left clock-gated hangs the bus (2026-11-27: reading all five
+ * froze the first shim on its white screen). Progress shows as black bands
+ * counted from the top: 1 = about to read CTL0, 2 = about to read the staged
+ * pipes, 3 = done; then the screen clears to black for the status text.
+ * Must run before anything else draws.
  */
 void con_init(void);
 void con_kick(void);

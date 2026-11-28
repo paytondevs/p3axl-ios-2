@@ -27,9 +27,14 @@
 
 uintptr_t fb_base = FB_BASE_DEFAULT;
 uint32_t fb_w = FB_W_DEFAULT, fb_h = FB_H_DEFAULT;
-uint32_t fb_stride = FB_W_DEFAULT * FB_BPP_DEFAULT, fb_bpp = FB_BPP_DEFAULT;
+uint32_t fb_stride = FB_STRIDE_DEFAULT, fb_bpp = FB_BPP_DEFAULT;
 int fb_detected;
 struct sspp_state sspp[SDE_NUM_SSPP];
+uint32_t ctl0_regs[5];
+
+#define ALIVE_FILL	0x1000000UL	/* 16 MiB: whole panel for any stride up to ~7.5 KB */
+#define BAND_STEP	0x180000UL	/* ~360 rows apart at 4352 bytes per row */
+#define BAND_LEN	0x40000UL	/* ~60 rows */
 
 static uint32_t con_bg;
 static int row;
@@ -73,41 +78,90 @@ static inline void put_px(uint32_t x, uint32_t y, uint32_t c)
 	}
 }
 
+static void fill64(uintptr_t a, uint64_t n, uint64_t v)
+{
+	volatile uint64_t *f = (volatile uint64_t *)a;
+	for (uint64_t i = 0; i < n / 8; i++)
+		f[i] = v;
+}
+
+/* Progress mark n (0-based): a black band, n-th from the top in any layout. */
+static void con_mark(int n)
+{
+	fill64(FB_BASE_DEFAULT + (uint64_t)n * BAND_STEP, BAND_LEN, 0);
+	con_kick();
+}
+
+/*
+ * CTL_LAYER blend-stage fields for the SDM670 pipes, in qcom,sde-sspp-off
+ * order (Linux sde_hw_ctl_setup_blendstage): VIG0 [2:0], VIG1 [5:3],
+ * DMA0 [20:18], DMA1 [23:21] of CTL_LAYER(lm); DMA2 [3:0] of CTL_LAYER_EXT2(lm).
+ * Nonzero = staged on that mixer.
+ */
+static uint32_t pipe_stage(int i, uint32_t layer, uint32_t ext2)
+{
+	if (i == 0)
+		return layer & 7;
+	if (i == 1)
+		return (layer >> 3) & 7;
+	if (i == 2)
+		return (layer >> 18) & 7;
+	if (i == 3)
+		return (layer >> 21) & 7;
+	return ext2 & 0xf;
+}
+
 void con_init(void)
 {
 	/* 1. Format-agnostic alive marker: every byte 0xff is white in any layout. */
-	volatile uint64_t *f = (volatile uint64_t *)FB_BASE_DEFAULT;
-	for (uint64_t i = 0; i < (uint64_t)FB_W_DEFAULT * 2220 * 4 / 8; i++)
-		f[i] = ~0ULL;
+	fill64(FB_BASE_DEFAULT, ALIVE_FILL, ~0ULL);
 	con_kick();
 
-	/* 2. Read every source pipe; adopt the one that fetches from the splash region. */
+	/* 2. Which pipes does CTL0 stage? (CTL0 is live: its START refreshes the panel.) */
+	con_mark(0);
+	ctl0_regs[0] = rd32(SDE_CTL0_BASE + 0x00);	/* CTL_LAYER(LM0) */
+	ctl0_regs[1] = rd32(SDE_CTL0_BASE + 0x04);	/* CTL_LAYER(LM1) */
+	ctl0_regs[2] = rd32(SDE_CTL0_BASE + 0x14);	/* CTL_TOP */
+	ctl0_regs[3] = rd32(SDE_CTL0_BASE + 0x40);	/* CTL_LAYER_EXT(LM0) */
+	ctl0_regs[4] = rd32(SDE_CTL0_BASE + 0x70);	/* CTL_LAYER_EXT2(LM0) */
+
+	/* 3. Read only the staged pipes. */
+	con_mark(1);
 	static const uint32_t off[SDE_NUM_SSPP] = { 0x5000, 0x7000, 0x25000, 0x27000, 0x29000 };
+	uint32_t layers = ctl0_regs[0] | ctl0_regs[1];
 	for (int i = 0; i < SDE_NUM_SSPP; i++) {
-		uintptr_t b = SDE_MDP_BASE + off[i];
 		sspp[i].off = off[i];
+		sspp[i].stage = pipe_stage(i, layers, ctl0_regs[4]);
+		if (!sspp[i].stage)
+			continue;
+		uintptr_t b = SDE_MDP_BASE + off[i];
 		sspp[i].size = rd32(b + SSPP_SRC_SIZE);
 		sspp[i].addr = rd32(b + SSPP_SRC0_ADDR);
 		sspp[i].ystride = rd32(b + SSPP_SRC_YSTRIDE0);
 		sspp[i].format = rd32(b + SSPP_SRC_FORMAT);
 	}
+	con_mark(2);
+
+	/* 4. Adopt the first plausible staged pipe; its address may be an SMMU IOVA. */
 	for (int i = 0; i < SDE_NUM_SSPP && !fb_detected; i++) {
 		uint32_t w = sspp[i].size & 0xffff, h = sspp[i].size >> 16;
 		uint32_t bpp = ((sspp[i].format >> 9) & 3) + 1;
 		uint32_t stride = sspp[i].ystride & 0xffff;
 		uintptr_t a = sspp[i].addr;
-		if (a < FB_BASE_DEFAULT || a >= FB_BASE_DEFAULT + FB_REGION_SIZE)
-			continue;	/* not the splash buffer (or an SMMU IOVA) */
+		if (!sspp[i].stage)
+			continue;
 		if (w < 720 || w > 1440 || h < 1280 || h > 3200 || (bpp != 3 && bpp != 4) || stride < w * bpp)
 			continue;
-		if ((uint64_t)stride * h > FB_BASE_DEFAULT + FB_REGION_SIZE - a)
+		int in_splash = a >= FB_BASE_DEFAULT && a < FB_BASE_DEFAULT + FB_REGION_SIZE;
+		uintptr_t base = in_splash ? a : FB_BASE_DEFAULT;
+		if ((uint64_t)stride * h > FB_BASE_DEFAULT + FB_REGION_SIZE - base)
 			continue;
-		fb_base = a;
+		fb_base = base;
 		fb_w = w;
 		fb_h = h;
 		fb_bpp = bpp;
 		fb_stride = stride;
-		fb_detected = 1;
+		fb_detected = in_splash ? 1 : 2;
 	}
 }
 
@@ -192,9 +246,15 @@ void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint
 
 void con_report(void)
 {
+	con_hex2("CTL0", "lm0=", ctl0_regs[0], "lm1=", ctl0_regs[1]);
+	con_hex2("CTL0", "top=", ctl0_regs[2], "ext2=", ctl0_regs[4]);
 	char label[] = "SSPP0";
 	for (int i = 0; i < SDE_NUM_SSPP; i++) {
 		label[4] = '0' + i;
+		if (!sspp[i].stage) {
+			con_str(label, "not staged, not read");
+			continue;
+		}
 		con_hex2(label, "size=", sspp[i].size, "addr=", sspp[i].addr);
 		con_hex2("", "strd=", sspp[i].ystride, "fmt=", sspp[i].format);
 	}
