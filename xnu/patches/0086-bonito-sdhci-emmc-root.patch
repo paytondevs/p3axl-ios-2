@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..3eaeaab
+index 0000000..f0937fc
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,902 @@
+@@ -0,0 +1,973 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -772,6 +772,76 @@ index 0000000..3eaeaab
 +	.d_type       = D_DISK,
 +};
 +
++/*
++ * CPU speed. Nothing in this kernel manages CPU frequency, so the cores stay
++ * at whatever the bootloader left. On SDM670 the OSM hardware does the
++ * switching (PLL and CPU rail) by itself; software only writes the index of
++ * a frequency-table step, as the Pixel kernel's clk-cpu-osm.c does:
++ *   0x000 ENABLE, 0x0bc CORE_DCVS_CTRL (bit 0: one request register per core),
++ *   0x110 + 32*i FREQ (lval [7:0] * 19.2 MHz, source [31:30], core count
++ *   [18:16]; the table ends where an entry repeats), 0x700 PSTATE_STATUS
++ *   (running lval [23:16]), 0x920 + 4*n DCVS_PERF_STATE_DESIRED of core n.
++ * The one thing that driver does besides is vote the memory rail (MX) to
++ * TURBO for steps at or above the DT's qcom,mx-turbo-freq (L3 1440 MHz,
++ * little cores 1708 MHz, none for the big cores). There is no RPMh driver
++ * here, so this stops at the highest step BELOW that limit.
++ * Boot-arg bonitocpu=0 only reports; nothing limits temperature in software.
++ */
++static void
++bonito_cpu_speed(void)
++{
++	static const struct {
++		const char *name;
++		vm_offset_t pa;
++		unsigned cores;
++		uint32_t mx_turbo_khz;  /* 0: no limit */
++	} dom[] = {
++		{ "l3", 0x17d41000UL, 1, 1440000 },
++		{ "little 0-5", 0x17d43000UL, 6, 1708000 },
++		{ "big 6-7", 0x17d45800UL, 2, 0 },
++	};
++	uint32_t mode = 1;
++
++	PE_parse_boot_argn("bonitocpu", &mode, sizeof(mode));
++	for (unsigned d = 0; d < sizeof(dom) / sizeof(dom[0]); d++) {
++		vm_offset_t b = ml_io_map(dom[d].pa, 0x1400);
++		if (b == 0) {
++			continue;
++		}
++		volatile uint32_t *r = (volatile uint32_t *)b;
++		uint32_t khz[40], n = 0, prev_cc = 0, best = 0;
++		for (unsigned i = 0; i < 40; i++) {
++			uint32_t v = r[(0x110 + 32 * i) / 4];
++			uint32_t f = (v >> 30) ? (v & 0xff) * 19200 : 300000, cc = (v >> 16) & 7;
++			if (i > 0 && f == khz[i - 1] && cc == prev_cc) {
++				break;
++			}
++			khz[n++] = f;
++			prev_cc = cc;
++		}
++		uint32_t en = r[0], ctl = r[0xbc / 4], want = r[0x920 / 4], lval = (r[0x700 / 4] >> 16) & 0xff;
++		for (unsigned i = 0; i < n; i++) {
++			if (dom[d].mx_turbo_khz == 0 || khz[i] < dom[d].mx_turbo_khz) {
++				best = i;
++			}
++		}
++		printf("BONITO CPU: %s: enable %#x per-core %u, %u steps %u-%u MHz, requested step %u (%u MHz), running %u MHz\n",
++		    dom[d].name, en, ctl & 1, n, n ? khz[0] / 1000 : 0, n ? khz[n - 1] / 1000 : 0,
++		    want, want < n ? khz[want] / 1000 : 0, lval * 19200 / 1000);
++		if (!mode || !(en & 1) || n < 2 || want >= n || best <= want) {
++			continue;
++		}
++		unsigned regs = (ctl & 1) ? dom[d].cores : 1;
++		for (unsigned c = 0; c < regs; c++) {
++			r[(0x920 + 4 * c) / 4] = best;
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay(5000);
++		printf("BONITO CPU: %s: requested step %u (%u MHz) on %u register(s), now running %u MHz\n",
++		    dom[d].name, best, khz[best] / 1000, regs, ((r[0x700 / 4] >> 16) & 0xff) * 19200 / 1000);
++	}
++}
++
 +static int
 +bonito_sdhci_init(void)
 +{
@@ -885,6 +955,7 @@ index 0000000..3eaeaab
 +	 * SDM670, clock offsets in sweet_usb.c).
 +	 */
 +	sweet_sample_start();
++	bonito_cpu_speed();
 +	sweet_usb_probe();
 +	/*
 +	 * sweetusbwait=N: hold the boot here for N seconds. The SWEET USB lines

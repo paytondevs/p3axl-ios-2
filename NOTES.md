@@ -1,6 +1,6 @@
 # Sargo (Pixel 3a, non-XL) track — 2026-11-27 (read first)
 
-## >>> HANDOFF 2026-11-28 (latest, read first): 6 cores, touch, keys and the live USB log work; iOS waited at the Apple logo because every device-ID query waited 5 s for Wi-Fi; ADT fix built, not booted <<<
+## >>> HANDOFF 2026-11-28 (latest, read first): iOS 16.7 runs on sargo with touch, keys, 6 cores and a live USB log, but slowly; CPU-frequency images built, not booted (milestone block further down in this section) <<<
 
 State: XNU boots on sargo from md0 and reads `userdata` over eMMC (results below). As of this note `userdata` still holds **Android's data; nothing has been flashed or erased by the agent** (the user was given the flash command, see below). What this session added, all local, **none of it run on the phone yet**:
 
@@ -73,7 +73,23 @@ State: XNU boots on sargo from md0 and reads `userdata` over eMMC (results below
 
 **Images (built, NOT booted):** kernel unchanged (`1a3df3ef…4264`, patches 0086-0090), new ADT, same cmdline: `shim/out/sargo-ios-boot-smp.img` `65db1c73…a04c` (`cpus=6`) and `shim/out/sargo-ios-boot.img` `bcdac73e…2c21` (`cpus=1`).
 
-**Now with the user:** `tools/sargo-usblog.sh` running, boot the `-smp` image. Expect LaunchServices to finish seeding in a reasonable time and SpringBoard's lock screen to appear; then try touch (swipe up from the bottom edge) and the power button. If it still sits at the logo, the `SMP lsd` stacks say where.
+## >>> 🎉🎉 MILESTONE 2026-11-28 ~03:15 local: iOS 16.7.16 IS USABLE ON THE PIXEL 3a (sargo) <<<
+
+Boot `shim/out/sargo-ios-boot-smp.img` `65db1c73…a04c` (kernel `1a3df3ef…4264` = CI run `46113168717` objects + patches 0086-0090 relinked locally, ADT `tools/mkadt.py --sargo` with the 1125x2436 canvas and `/chosen/mac-address-wifi0`/`bluetooth0`, `cpus=6`, 3.16 GiB, root on eMMC `userdata` read-write, image sha256 `e8334e36…7485` as flashed plus what iOS has written since). Log `logs/live-20261128-030938.txt`. **User: "it works!! she's havin a real hard time tho, lots of lag, no wallpaper, apps and animations are stuttery."** In the log: `exec SpringBoard`, lsd seeding finishes, `exec PosterBoard`, `exec Spotlight`, `exec Preferences` (Settings was opened; no CRASH line for it), 277 touch events, `SWEET FB: swap` lines; the only CRASH is `driverkitd` (sig 9) once; `fairplayd.H2` 36x and `bluetoothd` 34x relaunch; several daemons hit `crossed thread count high watermark (32)`. So the MAC-address fix was what unblocked SpringBoard, and touch input lands where the user expects well enough to use the UI (exact offset not measured).
+
+Not working / rough (user report + log):
+- **Slow and stuttery.** Everything is drawn by CoreAnimation's CPU renderer at 1125x2436; no GPU. CPU: six Kryo Silver cores at whatever frequency ABL left (not measured yet; nothing in the kernel managed CPU frequency), the two Kryo Gold cores off. Storage: 19.2 MHz PIO.
+- **No wallpaper** (guess: PosterBoard renders wallpapers with Metal).
+- **Early boot got slow in this boot only:** launchd `hello` → `Early boot complete` took 4 min 25 s (16 s and 59 s in the two boots before): `init_featureflags` 66 s (was 1.5 s) and `sysstatuscheck` 186 s (was 0.07 s); no storage errors. The only change from the previous boot is the ADT (MAC addresses), so the suspicion (unproven) is that UniqueDeviceID now gets one step further and waits on something with a ~60 s timeout (no serial number in the ADT?). The next images sample `sysstatuscheck` and `init_featureflags`.
+- A GPU driver is not a realistic route: iOS's Metal stack talks to Apple's AGX GPUs through Apple's own kernel driver and firmware; driving the Adreno 615 would mean writing a complete Metal device implementation for it.
+
+**CPU speed (built, NOT booted):** `bonito_cpu_speed()` in `bonito_sdhci.c` (0086), from the Pixel kernel's `clk-cpu-osm.c` (`research/kernel-src/`): OSM blocks L3 `0x17d41000`, little cores 0-5 `0x17d43000`, big cores 6-7 `0x17d45800`; `0x000` ENABLE, `0x0bc` CORE_DCVS_CTRL bit 0 = per-core requests, `0x110 + 32*i` frequency table (lval × 19.2 MHz, source [31:30], core count [18:16]), `0x700` PSTATE_STATUS (running lval [23:16]), `0x920 + 4*n` requested step. It prints each domain (`BONITO CPU: … N steps a-b MHz, requested step …, running … MHz`) and, unless `bonitocpu=0`, requests the highest step **below** the DT's `qcom,mx-turbo-freq` (L3 1440 MHz, little 1708 MHz, big: none), because the Linux driver votes the MX rail to TURBO at or above those and there is no RPMh driver here. Unknowns: what MX level ABL leaves (the Linux driver votes at least NOM for every step), and heat: nothing limits temperature in software (the hardware LMh limits are whatever firmware set).
+
+**Images (built, NOT booted):** kernel `xnu/out-local` sha256 `e700abf96952fd6710d7160d76c6259c1a9ba4763846799927d7a82a3cc4da6c`; cmdline as before with `sweetsample=SpringBoard,backboardd,sysstatuscheck,init_featureflags`: `shim/out/sargo-ios-boot-fast.img` `ec68ba27…e33b` (`cpus=6`) and `shim/out/sargo-ios-boot-fast8.img` `f3fc6b58…1227` (`cpus=8`: first attempt with the two Kryo Gold cores; the PSCI code has no core-type checks). `shim/out/sargo-ios-boot-smp.img` `65db1c73…` stays as the known-good fallback.
+
+**Next ideas for speed, in order of expected payoff (none started):** (1) render at 2x instead of 3x: `/chosen/display-scale` 2, 750x1624 canvas and presented size, and a scaler in `AppleCLCD::present` to the 1080x2220 panel (2.25x fewer pixels for the CPU renderer; also lets the whole frame be shown instead of cropping 108 px top and bottom); unknown whether UIKit/SpringBoard accept 2x with the iPhone X identity (`/product` artwork-device-subtype 2436). (2) Reduce Transparency / Reduce Motion (kills CPU blurs); needs a way to write preferences on the phone (pull the root with TWRP, edit on the Mac, flash a sparse diff with `tools/sparsediff.py`, or Settings if it works). (3) eMMC: HS timing at 50 MHz and DMA instead of PIO. (4) MX TURBO vote via RPMh to unlock the top CPU steps.
+
+**Now with the user:** `tools/sargo-usblog.sh` running, boot `sargo-ios-boot-fast.img`; compare how it feels; then optionally `-fast8`. Read `BONITO CPU:` lines and the `SMP sysstatuscheck` stacks.
 
 Other known gaps: eMMC at 19.2 MHz PIO (HS 50 MHz = CMD6 HS_TIMING + GCC RCG GPLL0, untested), cores 6-7 unused, no volume-up key, no persistent on-flash log (the USB live log replaces it), patches 0087-0090 have never been through CI (local relink only), `.github/workflows/shim.yml` and the README still describe the old flow.
 
