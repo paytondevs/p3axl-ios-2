@@ -394,29 +394,50 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Lab v6 (2026-11-27). Layout now known (lab v5: VIG0, 1080x2220,
-	 * 0x9c000000, stride 4320, 32 bpp). Remaining blocker: only the first
-	 * CTL_START after ABL produces a frame. Frame 1 = readout of the display
-	 * state before any kick. Then six attempts at a second frame, each
-	 * writing "Vn ..." on the variant line first; the first variant whose
-	 * marker appears on the panel is the fix. "after" lines record state.
-	 *   V1 START again                      (control: expected nothing)
-	 *   V2 clear MDP top INTR/INTR2 + START
-	 *   V3 ack DSI0 INT_CTRL status bits + START
-	 *   V4 FLUSH VIG0|LM0|CTL|INTF1 only + START
-	 *   V5 PP0 tear check off + START       (frame without waiting for TE)
-	 *   V6 DSI0 CMD_MODE_MDP_SW_TRIGGER     (no START)
+	 * Lab v7 (2026-11-27). Lab v6 forgot con_kick_enabled = 0, so its
+	 * black clear used up the only frame; none of its six second-frame
+	 * attempts showed. The state *after* frame 1 can never be in frame 1,
+	 * so this lab spans two boots: each boot shows (a) the record the
+	 * previous boot left in RAM and (b) its own pre-kick state in frame 1,
+	 * then records the post-frame state and seven second-frame attempts
+	 * to LAB_REC (inside Linux's alt_ramoops region, which ABL leaves
+	 * alone), then reboots. Hold Vol-Down during that reboot to land in
+	 * fastboot with RAM intact, and boot this image again.
+	 *   V1 START   V2 MDP INTR clear+START   V3 DSI INT ack+START
+	 *   V4 FLUSH VIG0|LM0|CTL|INTF1+START    V5 PP0 tear check off+START
+	 *   V6 DSI MDP SW trigger    V7 DISP_CC branches enabled + START
 	 */
 #define R(a) rd32(0x0ae00000UL + (a))
 #define D(a) rd32(0x0ae94000UL + (a))
+#define C(a) rd32(0x0af00000UL + (a))
+#define LAB_REC 0xa1b10000UL
+	volatile uint32_t *rec = (volatile uint32_t *)LAB_REC;
+	con_kick_enabled = 0;
 	con_clear(BLACK);
-	con_str("LAB6", "state before any kick");
+	if (rec[0] == 0x4c41424eU && rec[1] == 7) {	/* "NBAL", lab 7 */
+		con_hex2("PREV", "boot#", rec[2], "words=", rec[3]);
+		con_hex2("p CTL", "fl=", rec[4], "st=", rec[5]);
+		con_hex2("p PP0 lc", "", rec[6], "50ms=", rec[7]);
+		con_hex2("p INT", "st=", rec[8], "st2=", rec[9]);
+		con_hex2("p DSI", "st=", rec[10], "int=", rec[11]);
+		con_hex2("p DSI", "clk=", rec[12], "cst=", rec[13]);
+		con_hex2("p CC", "vs=", rec[14], "pclk=", rec[15]);
+		con_hex2("p CC", "byte=", rec[16], "mdp=", rec[17]);
+		for (int v = 1; v <= 7; v++) {
+			char l[] = "p V0";
+			l[3] = '0' + v;
+			con_hex2(l, "lc=", rec[15 + 3 * v], "dsi=", rec[16 + 3 * v]);
+		}
+		rec[0] = 0;
+	} else {
+		con_str("PREV", "no record (first lab 7 boot)");
+	}
+	uint32_t boot = (rec[1] == 7 ? rec[2] : 0) + 1;
+	con_hex2("NOW", "boot#", boot, "cpu_el=", (uint32_t)(rsr("currentel") >> 2));
 	con_hex2("CTL lm0", "", R(0x2000), "top=", R(0x2014));
 	con_hex2("CTL fl", "", R(0x2018), "st=", R(0x201c));
 	con_hex2("PP0 te", "", R(0x71000), "vs=", R(0x71004));
-	con_hex2("PP0 ht", "", R(0x71008), "wrc=", R(0x7100c));
-	con_hex2("PP0 vi", "", R(0x71010), "ic=", R(0x71014));
-	con_hex2("PP0 th", "", R(0x71018), "pos=", R(0x7101c));
+	con_hex2("PP0 ht", "", R(0x71008), "pos=", R(0x7101c));
 	uint32_t lc0 = R(0x7102c);
 	delay_ms(50);
 	con_hex2("PP0 lc", "", lc0, "50ms=", R(0x7102c));
@@ -425,27 +446,37 @@ void shim_main(uint64_t dtb)
 	con_hex2("INT2 en", "", R(0x1008), "st=", R(0x100c));
 	con_hex2("DSI ctl", "", D(0x004), "st=", D(0x008));
 	con_hex2("DSI mdp", "", D(0x040), "trig=", D(0x080));
-	con_hex2("DSI int", "", D(0x110), "mux=", D(0x084));
-	con_hex2("DSI clk", "", D(0x11c), "cst=", D(0x120));
-	con_hex2("DSI lane", "", D(0x0a4), "lctl=", D(0x0a8));
-	con_kick_now();					/* frame 1 */
+	con_hex2("DSI int", "", D(0x110), "clk=", D(0x11c));
+	con_hex2("DSI cst", "", D(0x120), "lane=", D(0x0a4));
+	con_hex2("CC vsync", "", C(0x2024), "mdp=", C(0x200c));
+	con_hex2("CC pclk", "", C(0x2004), "byte=", C(0x2028));
+	con_hex2("CC esc", "", C(0x2038), "bint=", C(0x202c));
+	con_kick_now();					/* the one frame */
+
+	/* Everything below goes to the RAM record for the next boot. */
 	delay_ms(1000);
-	con_str("AFTER1", "state 1 s after frame 1");
-	con_hex2("CTL fl", "", R(0x2018), "st=", R(0x201c));
-	uint32_t lc1 = R(0x7102c);
+	uint32_t w[40];
+	int n = 0;
+	w[n++] = 0x4c41424eU;
+	w[n++] = 7;
+	w[n++] = boot;
+	w[n++] = 0;					/* word count, set below */
+	w[n++] = R(0x2018);
+	w[n++] = R(0x201c);
+	w[n++] = R(0x7102c);
 	delay_ms(50);
-	con_hex2("PP0 lc", "", lc1, "50ms=", R(0x7102c));
-	con_hex2("INT st", "", R(0x1014), "st2=", R(0x100c));
-	con_hex2("DSI st", "", D(0x008), "int=", D(0x110));
-	for (int v = 1; v <= 6; v++) {
-		con_set_row(25 + v);
-		char lab[] = "V0";
-		lab[1] = '0' + v;
-		con_str(lab, v == 1 ? "START again: WORKED" :
-			     v == 2 ? "INTR clear+START: WORKED" :
-			     v == 3 ? "DSI ack+START: WORKED" :
-			     v == 4 ? "FLUSH 4 bits+START: WORKED" :
-			     v == 5 ? "TE off+START: WORKED" : "DSI MDP SW trig: WORKED");
+	w[n++] = R(0x7102c);
+	w[n++] = R(0x1014);
+	w[n++] = R(0x100c);
+	w[n++] = D(0x008);
+	w[n++] = D(0x110);
+	w[n++] = D(0x11c);
+	w[n++] = D(0x120);
+	w[n++] = C(0x2024);
+	w[n++] = C(0x2004);
+	w[n++] = C(0x2028);
+	w[n++] = C(0x200c);
+	for (int v = 1; v <= 7; v++) {
 		__asm__ volatile("dsb sy" ::: "memory");
 		if (v == 2) {
 			wr32(0x0ae01018UL, 0xffffffffU);
@@ -456,21 +487,30 @@ void shim_main(uint64_t dtb)
 			wr32(0x0ae02018UL, (1U << 0) | (1U << 6) | (1U << 17) | (1U << 30));
 		} else if (v == 5) {
 			wr32(0x0ae71000UL, 0);
+		} else if (v == 7) {
+			static const uint32_t cb[8] = { 0x200c, 0x2024, 0x2004, 0x2028, 0x202c, 0x2038, 0x4004, 0x4008 };
+			for (int i = 0; i < 8; i++)
+				wr32(0x0af00000UL + cb[i], C(cb[i]) | 1);	/* CLK_ENABLE */
+			delay_ms(5);
 		}
 		__asm__ volatile("dsb sy" ::: "memory");
 		if (v == 6)
 			wr32(0x0ae94090UL, 1);
 		else
 			con_kick_now();
-		delay_ms(3000);
-		con_set_row(33 + v);
-		char al[] = "after0";
-		al[5] = '0' + v;
-		con_hex2(al, "lc=", R(0x7102c), "int=", R(0x1014));
+		delay_ms(2000);
+		w[n++] = R(0x7102c);
+		w[n++] = D(0x008);
+		w[n++] = R(0x1014);
 	}
+	w[3] = n;
+	for (int i = 0; i < n; i++)
+		rec[i] = w[i];
+	__asm__ volatile("dsb sy" ::: "memory");
 #undef R
 #undef D
-	delay_ms(2000);
+#undef C
+	delay_ms(1000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
 	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
