@@ -394,55 +394,52 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Lab v4 (2026-11-27): register readout in the one frame we get.
-	 * Labs v1-v3: only the first CTL_START after ABL shows (a second one
-	 * 230 ms later did not). So CPU0 never kicks: it draws, reads registers
-	 * from safest to riskiest and draws each value at once; CPU1 (PSCI
-	 * CPU_ON) waits 7 s and does the single kick, so a read that hangs CPU0
-	 * still leaves everything drawn before it visible. CPU0 kicks itself at
-	 * ~10 s if CPU1 never did. Reboot at ~25 s.
+	 * Lab v5 (2026-11-27): find the scanout layout. Lab v4's single frame
+	 * showed ~21 sheared text lines (all reads returned) drawn at 32 bpp /
+	 * 4352, so that layout is wrong. Draw the same 3-line readout in several
+	 * candidate layouts, each in its own byte range from 0x9c000000; exactly
+	 * one copy should be readable and it names its layout. First copy uses
+	 * the layout the staged pipe reports. CPU1 makes the single kick at 7 s.
 	 */
 	con_kick_enabled = 0;
-	con_clear(BLACK);
-	con_str("LAB4", "regs, one kick by cpu1 at 7s");
 	int64_t on = smc(PSCI_CPU_ON, 0x100, (uintptr_t)secondary_entry, 1);
-	con_hex2("CPU_ON", "cpu1=", (uint32_t)on, "el=", (uint32_t)(rsr("currentel") >> 2));
-	/* display clock controller branch registers: bit 31 = CLK_OFF */
-	con_hex2("CC mdp", "", rd32(0x0af0200cUL), "vsync=", rd32(0x0af02024UL));
-	con_hex2("CC pclk", "", rd32(0x0af02004UL), "byte=", rd32(0x0af02028UL));
-	con_hex2("CC bint", "", rd32(0x0af0202cUL), "esc=", rd32(0x0af02038UL));
-	con_hex2("CC ahb", "", rd32(0x0af04004UL), "axi=", rd32(0x0af04008UL));
-	/* CTL0 */
-	con_hex2("CTL lm0", "", rd32(0x0ae02000UL), "top=", rd32(0x0ae02014UL));
-	con_hex2("CTL fl", "", rd32(0x0ae02018UL), "st=", rd32(0x0ae0201cUL));
-	con_hex2("CTL ext", "", rd32(0x0ae02040UL), "ext2=", rd32(0x0ae02070UL));
-	/* PP0 tear check */
-	con_hex2("PP0 te", "", rd32(0x0ae71000UL), "vs=", rd32(0x0ae71004UL));
-	con_hex2("PP0 ht", "", rd32(0x0ae71008UL), "pos=", rd32(0x0ae7101cUL));
-	uint32_t lc0 = rd32(0x0ae7102cUL);
-	delay_ms(100);
-	con_hex2("PP0 lc", "", lc0, "100ms=", rd32(0x0ae7102cUL));
-	con_hex2("PP0 olc", "", rd32(0x0ae71028UL), "ar=", rd32(0x0ae71030UL));
-	/* MDP top interrupts */
-	con_hex2("MDP int", "en=", rd32(0x0ae01010UL), "st=", rd32(0x0ae01014UL));
-	/* the pipes CTL0 stages (only those: an unclocked SSPP read hung v1) */
 	uint32_t lm = rd32(0x0ae02000UL), ext2 = rd32(0x0ae02070UL);
 	static const uint32_t poff[5] = { 0x5000, 0x7000, 0x25000, 0x27000, 0x29000 };
 	uint32_t pst[5] = { lm & 7, (lm >> 3) & 7, (lm >> 18) & 7, (lm >> 21) & 7, ext2 & 0xf };
-	for (int i = 0; i < 5; i++) {
+	int pipe = -1;
+	uint32_t psz = 0, pad = 0, pstr = 0, pfm = 0;
+	for (int i = 0; i < 5 && pipe < 0; i++) {
 		if (!pst[i])
 			continue;
 		uintptr_t b = 0x0ae00000UL + poff[i];
-		char l[] = "SSPP0";
-		l[4] = '0' + i;
-		con_hex2(l, "sz=", rd32(b), "ad=", rd32(b + 0x14));
-		con_hex2(l, "st=", rd32(b + 0x24), "fm=", rd32(b + 0x30));
+		pipe = i;
+		psz = rd32(b);
+		pad = rd32(b + 0x14);
+		pstr = rd32(b + 0x24);
+		pfm = rd32(b + 0x30);
 	}
-	/* DSI0 controller (riskiest: needs its own AHB/esc clocks) */
-	con_hex2("DSI ver", "", rd32(0x0ae94000UL), "ctrl=", rd32(0x0ae94004UL));
-	con_hex2("DSI st", "", rd32(0x0ae94008UL), "mdp=", rd32(0x0ae94040UL));
-	con_hex2("DSI int", "", rd32(0x0ae94110UL), "clk=", rd32(0x0ae94118UL));
-	con_str("DONE", "all reads returned");
+	uint32_t pbpp = ((pfm >> 9) & 3) + 1, pstride = pstr & 0xffff;
+	if (pipe < 0 || pstride < 1080 * 3 || pstride > 0x4000 || pbpp < 3)
+		pstride = 4352, pbpp = 4;	/* no usable report: repeat the v4 layout */
+	static const uint32_t cand[8][2] = {
+		{ 0, 0 }, { 4320, 4 }, { 4352, 4 }, { 4416, 4 }, { 4608, 4 }, { 3240, 3 }, { 3264, 3 }, { 8640, 4 },
+	};
+	uintptr_t base = 0x9c000000UL;
+	for (int k = 0; k < 8; k++) {
+		uint32_t st = k ? cand[k][0] : pstride, bp = k ? cand[k][1] : pbpp;
+		fb_base = base;
+		fb_stride = st;
+		fb_bpp = bp;
+		fb_w = 1080;
+		fb_h = 192;		/* 24 margin + 3 lines x 48 + 24 */
+		con_clear(BLACK);
+		char lab[] = "L0";
+		lab[1] = '0' + k;
+		con_hex2(lab, k ? "stride=" : "PIPE st=", st, "bpp=", bp);
+		con_hex2("", "sz=", psz, "ad=", pad);
+		con_hex2("", "str=", pstr, "fm=", pfm | ((uint32_t)pipe << 28) | ((uint32_t)on & 0xf) << 24);
+		base += ((uint64_t)st * fb_h + 63) & ~63UL;
+	}
 	delay_ms(10000);
 	if (!lab_kicked)
 		con_kick_now();		/* CPU1 never kicked */
