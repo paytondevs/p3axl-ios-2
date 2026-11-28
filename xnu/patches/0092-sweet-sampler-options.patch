@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..4ce2e09 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -10,7 +10,10 @@
+  * with tools/sweet-crash.py). A thread blocked in a syscall shows the
+  * syscall stub in pc and its caller in lr/bt.
+  *
+- * First sample 90 s after start, then every 120 s, 40 samples at most.
++ * First sample 90 s after start, then every 120 s, 40 samples at most;
++ * boot-args sweetsamplefirst=, sweetsampleevery= (seconds) and
++ * sweetsamplemax= change that. The name "*" samples every process (for
++ * early-boot stalls, when few exist: use it with a small sweetsamplemax).
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -30,6 +33,9 @@ static bool
+ sweet_sample_wanted(const char *name)
+ {
+ 	size_t n = strlen(name);
++	if (sweet_sample_names[0] == '*') {
++		return true;
++	}
+ 	for (const char *t = sweet_sample_names; *t;) {
+ 		const char *end = strchr(t, ',');
+ 		size_t tl = end ? (size_t)(end - t) : strlen(t);
+@@ -70,11 +76,18 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
+-	for (int i = 0; i < 40; i++) {
+-		printf("SMP --- sample %d\n", i);
++	uint32_t first = 90, every = 120, max = 40;
++	PE_parse_boot_argn("sweetsamplefirst", &first, sizeof(first));
++	PE_parse_boot_argn("sweetsampleevery", &every, sizeof(every));
++	PE_parse_boot_argn("sweetsamplemax", &max, sizeof(max));
++	if (every == 0) {
++		every = 1;
++	}
++	(void)tsleep(&chan, PZERO, "sweetsmp", (int)(first * (uint32_t)hz));
++	for (uint32_t i = 0; i < max; i++) {
++		printf("SMP --- sample %u\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", (int)(every * (uint32_t)hz));
+ 	}
+ }
+ 
