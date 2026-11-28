@@ -1,0 +1,477 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 03defe6..2985070 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -28,6 +28,11 @@ void sweet_touch_init(void);
+ #define TOUCH_GCC_VOTE   0x5200cu
+ #define TOUCH_RCG       0x18148u    /* wrapper1 LOCAL S1 = global SE7 */
+ #define TOUCH_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
++#if defined(ARM64_BOARD_CONFIG_BONITO)
++#define TOUCH_GPIO_MAP_SIZE 0x96000u    /* gpio 0..149 (reset 99, irq 125) */
++#else
++#define TOUCH_GPIO_MAP_SIZE 0x5b000u
++#endif
+ #define TOUCH_GPIO_IO(n)  (TOUCH_GPIO_CFG(n) + 4u)
+ #define TOUCH_MAX        10u
+ #define TOUCH_GOODIX     1
+@@ -545,6 +550,375 @@ touch_se_init(void)
+ 	return true;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BONITO)
++/*
++ * Google Pixel 3a / 3a XL (b4s4, SDM670): Synaptics DSX (RMI4) at 0x20 on
++ * the same serial engine and pins as sweet's panel ICs (i2c@a84000 = QUP
++ * SE9, TLMM gpio6/7 function qup9; the TLMM NORTH tile and the GCC QUP
++ * clock registers are at the same addresses). Board wiring from the phone's
++ * device tree:
++ *   power   PM660 GPIO12 (SID 0, 0xcb00) output high   (touch_power_default)
++ *   reset   TLMM gpio99, active low: 1 ms, then 20 ms   (NORTH)
++ *   irq     TLMM gpio125, active low                     (NORTH)
++ *   switch  TLMM gpio135 low = the application processor owns the bus (WEST)
++ * RMI4 as in the Pixel kernel's synaptics_dsx_core.c: page select register
++ * 0xff, 6-byte PDT entries from 0xe9 downwards, F01 (device control) and F12
++ * (2-D sensor: 8 bytes per finger at data base + [data0 present]; object
++ * type 1 = finger, 6 = gloved finger). Coordinates are scaled from the
++ * sensor's maximum (F12 control 8) to panel pixels.
++ */
++#define B4S4_TLMM_WEST_PA   0x03500000u
++#define B4S4_PIN_RESET      99u
++#define B4S4_PIN_IRQ        125u
++#define B4S4_PIN_SWITCH     135u
++#define B4S4_FINGERS        5u
++#define RMI_ADDR            0x20u
++
++/* SPMI PMIC arbiter v5 (Linux spmi-pmic-arb.c), used for PM660 GPIO12 only. */
++#define PM_CORE_PA          0x0c440000u
++#define PM_CHNL_PA          0x0c600000u
++#define PM_OBS_PA           0x0e600000u
++#define PM_CNFG_PA          0x0c40a000u
++#define PM_GPIO12_PPID      0x0cbu      /* SID 0, peripheral 0xcb */
++
++static vm_offset_t pm_obs, pm_chnl;     /* that APID's observer and write channel */
++
++static bool
++pm_op(vm_offset_t ch, uint32_t cmd)
++{
++	touch_wr(ch, 0x00, cmd);
++	for (unsigned i = 0; i < 2000; ++i) {
++		uint32_t status = touch_rd(ch, 0x08);
++		if (status & 1u) {
++			return !(status & 0x0eu);       /* denied / failure / dropped */
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++pm_read(uint8_t off, uint8_t *v)
++{
++	if (!pm_obs || !pm_op(pm_obs, (1u << 27) | ((uint32_t)off << 4))) {     /* EXT_READL, 1 byte */
++		return false;
++	}
++	*v = (uint8_t)touch_rd(pm_obs, 0x18);
++	return true;
++}
++
++static bool
++pm_write(uint8_t off, uint8_t v)
++{
++	if (!pm_chnl) {
++		return false;
++	}
++	touch_wr(pm_chnl, 0x10, v);                                     /* WDATA0 */
++	return pm_op(pm_chnl, (0u << 27) | ((uint32_t)off << 4));       /* EXT_WRITEL, 1 byte */
++}
++
++/*
++ * The touch IC's supply switch. Reports the pad; if it is an LV/MV GPIO that
++ * is not already an enabled output driving high, programs exactly what the
++ * Android kernel's pinctrl state does (value, then direction, then enable).
++ * Boot-arg sargotouchpwr=0 forbids the writes.
++ */
++static void
++b4s4_power(void)
++{
++	vm_offset_t core = ml_io_map(PM_CORE_PA, 0x2000), cnfg = ml_io_map(PM_CNFG_PA, 0x1000);
++	vm_offset_t obs = ml_io_map(PM_OBS_PA, 0x10000);
++	if (!core || !cnfg || !obs) {
++		printf("SWEET TOUCH: SPMI mapping failed; power not checked\n");
++		return;
++	}
++	uint32_t version = touch_rd(core, 0), count = touch_rd(core, 4) & 0x7ffu;
++	unsigned apid = ~0u, owner = 7;
++	if ((version >> 28) != 5u || count == 0 || count > 512) {
++		printf("SWEET TOUCH: unsupported SPMI arbiter %#x; power not checked\n", version);
++		return;
++	}
++	for (unsigned i = 0; i < count; ++i) {
++		uint32_t map = touch_rd(core, 0x900u + 4u * i);
++		if (map == 0 || ((map >> 8) & 0xfffu) != PM_GPIO12_PPID) {
++			continue;
++		}
++		unsigned o = touch_rd(cnfg, 0x700u + 4u * i) & 7u;
++		if (apid == ~0u || o == 0) {
++			apid = i;
++			owner = o;
++		}
++	}
++	if (apid == ~0u) {
++		printf("SWEET TOUCH: no SPMI APID for PM660 GPIO12; power not checked\n");
++		return;
++	}
++	pm_obs = obs + 0x80u * apid;
++	if (owner == 0) {
++		pm_chnl = ml_io_map(PM_CHNL_PA + 0x10000u * apid, 0x1000);
++	}
++	uint8_t sub = 0, rt = 0, mode = 0, vin = 0, pull = 0, src = 0, out = 0, en = 0;
++	bool ok = pm_read(0x05, &sub);
++	ok = pm_read(0x10, &rt) && ok;
++	ok = pm_read(0x40, &mode) && ok;
++	ok = pm_read(0x41, &vin) && ok;
++	ok = pm_read(0x42, &pull) && ok;
++	ok = pm_read(0x44, &src) && ok;
++	ok = pm_read(0x45, &out) && ok;
++	ok = pm_read(0x46, &en) && ok;
++	printf("SWEET TOUCH: PM660 GPIO12 apid %u owner %u read %d: subtype %02x rt %02x mode %02x vin %02x pull %02x src %02x out %02x en %02x\n",
++	    apid, owner, ok, sub, rt, mode, vin, pull, src, out, en);
++	if (!ok) {
++		return;
++	}
++	if ((en & 0x80u) && (mode & 3u) == 1u && (src & 0x80u)) {
++		printf("SWEET TOUCH: touch power already on\n");
++		return;
++	}
++	int allow = 1;
++	(void)PE_parse_boot_argn("sargotouchpwr", &allow, sizeof(allow));
++	if (!allow || !pm_chnl || (sub != 0x10 && sub != 0x11)) {
++		printf("SWEET TOUCH: touch power is off and was NOT changed (allow %d, write channel %d, subtype %02x)\n",
++		    allow, pm_chnl != 0, sub);
++		return;
++	}
++	bool w = pm_write(0x44, 0x80);          /* output source 0, driven high */
++	w = pm_write(0x40, 0x01) && w;          /* digital output */
++	w = pm_write(0x46, 0x80) && w;          /* enable */
++	(void)pm_read(0x10, &rt);
++	(void)pm_read(0x40, &mode);
++	(void)pm_read(0x44, &src);
++	(void)pm_read(0x46, &en);
++	printf("SWEET TOUCH: touch power switched on (writes %d): rt %02x mode %02x src %02x en %02x\n",
++	    w, rt, mode, src, en);
++}
++
++static struct {
++	uint8_t page;                   /* selected RMI page, 0xff = unknown */
++	uint16_t f01_query, f01_ctrl, f01_data;
++	uint16_t f12_query, f12_ctrl, f12_data;
++	uint16_t f12_data1;             /* finger records */
++	uint32_t max_x, max_y;          /* sensor maximum */
++	uint32_t panel_w, panel_h;
++} rmi = { .page = 0xff };
++
++static int
++rmi_set_page(uint8_t page)
++{
++	if (rmi.page == page) {
++		return 0;
++	}
++	const uint8_t w[2] = { 0xff, page };
++	int err = touch_msg(RMI_ADDR, w, 2, NULL, 0, false);
++	rmi.page = err ? 0xff : page;
++	return err;
++}
++
++static int
++rmi_read(uint16_t reg, uint8_t *buf, unsigned len)
++{
++	int err = rmi_set_page((uint8_t)(reg >> 8));
++	return err ? err : touch_read(RMI_ADDR, reg & 0xffu, false, buf, len);
++}
++
++static int
++rmi_write1(uint16_t reg, uint8_t v)
++{
++	int err = rmi_set_page((uint8_t)(reg >> 8));
++	if (err) {
++		return err;
++	}
++	const uint8_t w[2] = { (uint8_t)reg, v };
++	return touch_msg(RMI_ADDR, w, 2, NULL, 0, false);
++}
++
++/* Page description table: which functions the firmware has and where. */
++static bool
++rmi_scan(void)
++{
++	bool f01 = false, f12 = false;
++	for (unsigned page = 0; page < 4; ++page) {
++		for (unsigned addr = 0xe9; addr > 0xd0; addr -= 6) {
++			uint8_t e[6];
++			int err = rmi_read((uint16_t)((page << 8) | addr), e, sizeof(e));
++			if (err) {
++				printf("SWEET TOUCH: rmi PDT read page %u addr %#x err %d irq %#x\n",
++				    page, addr, err, st.irq_status);
++				return false;
++			}
++			if (e[5] == 0) {
++				break;          /* end of this page's table */
++			}
++			printf("SWEET TOUCH: rmi F%02x page %u query %02x cmd %02x ctrl %02x data %02x intr %u ver %u\n",
++			    e[5], page, e[0], e[1], e[2], e[3], e[4] & 7u, (e[4] >> 5) & 3u);
++			uint16_t base = (uint16_t)(page << 8);
++			if (e[5] == 0x01 && !f01) {
++				f01 = true;
++				rmi.f01_query = base | e[0];
++				rmi.f01_ctrl = base | e[2];
++				rmi.f01_data = base | e[3];
++			} else if (e[5] == 0x12 && !f12) {
++				f12 = true;
++				rmi.f12_query = base | e[0];
++				rmi.f12_ctrl = base | e[2];
++				rmi.f12_data = base | e[3];
++			}
++		}
++	}
++	if (!f01 || !f12) {
++		printf("SWEET TOUCH: rmi needs F01 and F12 (found %d %d)\n", f01, f12);
++	}
++	return f01 && f12;
++}
++
++static bool
++rmi_setup(void)
++{
++	uint8_t id[11] = {0}, status = 0, ctrl0 = 0, q[4] = {0}, size = 0;
++	if (rmi_read(rmi.f01_query + 11, id, 10) || rmi_read(rmi.f01_data, &status, 1) ||
++	    rmi_read(rmi.f01_ctrl, &ctrl0, 1)) {
++		printf("SWEET TOUCH: rmi F01 read failed irq %#x\n", st.irq_status);
++		return false;
++	}
++	for (unsigned i = 0; i < 10; ++i) {
++		if (id[i] != 0 && (id[i] < 0x20 || id[i] > 0x7e)) {
++			id[i] = '?';
++		}
++	}
++	printf("SWEET TOUCH: rmi product \"%s\" status %02x ctrl0 %02x\n", (const char *)id, status, ctrl0);
++	if (status & 0x40u) {
++		printf("SWEET TOUCH: controller is in its bootloader (flash prog), no touch reports\n");
++		return false;
++	}
++	/* Normal operation, no sleep, "configured" (clears the unconfigured status). */
++	(void)rmi_write1(rmi.f01_ctrl, (uint8_t)((ctrl0 & ~3u) | 0x84u));
++
++	/* Finger records start after data0 if the firmware has one (query 8). */
++	if (rmi_read(rmi.f12_query + 7, &size, 1) || size == 0 ||
++	    rmi_read(rmi.f12_query + 8, q, size > sizeof(q) ? sizeof(q) : size)) {
++		printf("SWEET TOUCH: rmi F12 query 8 read failed\n");
++		return false;
++	}
++	rmi.f12_data1 = rmi.f12_data + (size >= 2 ? (q[1] & 1u) : 0u);
++
++	/* Sensor maximum: F12 control 8, behind the control registers 0..7 present (query 5). */
++	uint8_t q5[4] = {0}, c8[4] = {0};
++	rmi.max_x = rmi.panel_w - 1;
++	rmi.max_y = rmi.panel_h - 1;
++	if (!rmi_read(rmi.f12_query + 4, &size, 1) && size >= 2 &&
++	    !rmi_read(rmi.f12_query + 5, q5, size > sizeof(q5) ? sizeof(q5) : size)) {
++		unsigned off = 0;
++		for (unsigned b = 0; b < 8; ++b) {
++			off += (q5[1] >> b) & 1u;
++		}
++		/* q5[1] bit 0 = ctrl 0 ... bit 7 = ctrl 7; ctrl 8 is bit 0 of q5[2] */
++		if (size >= 3 && (q5[2] & 1u) && !rmi_read(rmi.f12_ctrl + off, c8, sizeof(c8))) {
++			uint32_t mx = c8[0] | ((uint32_t)c8[1] << 8), my = c8[2] | ((uint32_t)c8[3] << 8);
++			if (mx >= 100 && my >= 100) {
++				rmi.max_x = mx;
++				rmi.max_y = my;
++			}
++		}
++	}
++	printf("SWEET TOUCH: rmi F12 finger data at %#x, sensor max %u x %u, panel %u x %u\n",
++	    rmi.f12_data1, rmi.max_x, rmi.max_y, rmi.panel_w, rmi.panel_h);
++	return true;
++}
++
++static int
++rmi_report(void)
++{
++	uint8_t isr = 0, buf[B4S4_FINGERS * 8];
++	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
++	uint32_t mask = 0;
++	/* Reading the interrupt status releases the attention line. */
++	int err = rmi_read(rmi.f01_data + 1, &isr, 1);
++	if (err) {
++		return err;
++	}
++	err = rmi_read(rmi.f12_data1, buf, sizeof(buf));
++	if (err) {
++		return err;
++	}
++	for (unsigned i = 0; i < B4S4_FINGERS; ++i) {
++		const uint8_t *p = buf + i * 8;
++		if (p[0] != 1 && p[0] != 6) {
++			continue;       /* no object, or stylus / palm / hover */
++		}
++		uint32_t sx = p[1] | ((uint32_t)p[2] << 8), sy = p[3] | ((uint32_t)p[4] << 8);
++		if (sx > rmi.max_x || sy > rmi.max_y) {
++			continue;
++		}
++		mask |= 1u << i;
++		x[i] = (int)(sx * (rmi.panel_w - 1) / rmi.max_x);
++		y[i] = (int)(sy * (rmi.panel_h - 1) / rmi.max_y);
++	}
++	touch_report(mask, x, y);
++	return 0;
++}
++
++static void
++b4s4_touch(void)
++{
++	rmi.panel_w = (uint32_t)PE_state.video.v_width;
++	rmi.panel_h = (uint32_t)PE_state.video.v_height;
++	if (rmi.panel_w < 2 || rmi.panel_h < 2) {
++		rmi.panel_w = 1080;
++		rmi.panel_h = 2220;
++	}
++	vm_offset_t sw = ml_io_map(B4S4_TLMM_WEST_PA + TOUCH_GPIO_CFG(B4S4_PIN_SWITCH), 0x1000);
++	printf("SWEET TOUCH: b4s4 TLMM reset(99) %#x/%#x irq(125) %#x/%#x switch(135) %#x/%#x sda/scl %#x %#x\n",
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(B4S4_PIN_RESET)), touch_rd(st.gpio, TOUCH_GPIO_IO(B4S4_PIN_RESET)),
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(B4S4_PIN_IRQ)), touch_rd(st.gpio, TOUCH_GPIO_IO(B4S4_PIN_IRQ)),
++	    sw ? touch_rd(sw, 0) : 0, sw ? touch_rd(sw, 4) : 0,
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(6)), touch_rd(st.gpio, TOUCH_GPIO_CFG(7)));
++
++	/* Hold the IC in reset while its supply comes up. */
++	touch_gpio(B4S4_PIN_RESET, 0, 0, 0, true, false);
++	b4s4_power();
++	if (sw) {
++		/* The bus switch to the application processor: output low, 2 mA, no pull. */
++		touch_wr(sw, 4, touch_rd(sw, 4) & ~2u);
++		touch_wr(sw, 0, (touch_rd(sw, 0) & ~0x3ffu) | 0x200u);
++	}
++	touch_gpio(B4S4_PIN_IRQ, 0, 0, 0, false, false);        /* input, no pull */
++	touch_gpio(6, 1, 0, 3, false, false);                   /* qup9 SDA/SCL, 8 mA, no pull */
++	touch_gpio(7, 1, 0, 3, false, false);
++	touch_wait(20);
++	touch_gpio(B4S4_PIN_RESET, 0, 0, 0, true, true);
++	touch_wait(200);        /* DT asks for 20 ms; the firmware needs longer to answer */
++
++	st.probing = true;
++	bool found = rmi_scan();
++	st.probing = false;
++	if (st.dead || !found || !rmi_setup()) {
++		printf("SWEET TOUCH: no usable Synaptics RMI4 controller at 0x20 (dead=%d); stopping\n", st.dead);
++		return;
++	}
++	printf("SWEET TOUCH: selected Synaptics RMI4 F12, %u fingers, poll=10ms\n", B4S4_FINGERS);
++	unsigned errors = 0, ticks = 0;
++	while (!st.dead) {
++		/* Read while the attention line is low or a finger is down, and every 100 ms anyway. */
++		if (st.active || !(touch_rd(st.gpio, TOUCH_GPIO_IO(B4S4_PIN_IRQ)) & 1u) || (++ticks % 10u) == 0) {
++			int err = rmi_report();
++			if (err) {
++				rmi.page = 0xff;
++				if ((errors++ % 100u) == 0) {
++					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
++				}
++				if (errors == 10) {
++					touch_report(0, st.x, st.y);    /* release after persistent bad reads */
++				}
++			} else {
++				errors = 0;
++			}
++		}
++		touch_wait(10);
++	}
++	touch_report(0, st.x, st.y);
++}
++#endif /* ARM64_BOARD_CONFIG_BONITO */
++
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+@@ -560,7 +934,7 @@ touch_thread(void *arg, wait_result_t result)
+ 	touch_wait(delay_s * 1000u);
+ 	printf("SWEET TOUCH: mapping GCC/TLMM/SE7\n");
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000);
+-	st.gpio = ml_io_map(TOUCH_NORTH_PA, 0x5b000);
++	st.gpio = ml_io_map(TOUCH_NORTH_PA, TOUCH_GPIO_MAP_SIZE);
+ 	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
+ 	if (!st.gcc || !st.gpio || !st.se) {
+ 		printf("SWEET TOUCH: MMIO mapping failed\n");
+@@ -569,6 +943,14 @@ touch_thread(void *arg, wait_result_t result)
+ 	if (!touch_clocks() || !touch_se_init()) {
+ 		goto out;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BONITO)
++	/* This kernel only runs on the Pixel 3a boards: sweet's regulator and
++	 * panel ICs below are never touched. */
++	if (st.se != 0) {
++		b4s4_touch();
++		goto out;
++	}
++#endif
+ 	printf("SWEET TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; voting L11C through RPMh\n",
+ 	    touch_rd(st.gpio, TOUCH_GPIO_IO(8)), touch_rd(st.gpio, TOUCH_GPIO_IO(9)),
+ 	    touch_rd(st.gpio, TOUCH_GPIO_IO(90)));
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..30a669d 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -368,6 +368,7 @@ protected:
+ private:
+ 	IOLock *fLock;
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
++	int fPanelW, fPanelH;           /* the real panel, as AppleCLCD centres it */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -434,10 +435,22 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? 2400 : 2436;
+-	fOffX = (fLogicalW - 1080) / 2;
+-	fOffY = (fLogicalH - 2400) / 2;
++	/* Same rule as AppleCLCD::start (SweetFramebuffer.cpp): the panel is shown
++	 * centred in the presented 1125x2436 unless it is larger or native. */
++	fPanelW = (int)PE_state.video.v_width;
++	fPanelH = (int)PE_state.video.v_height;
++	if (fPanelW < 2 || fPanelH < 2) {
++		fPanelW = 1080;
++		fPanelH = 2400;
++	}
++	fLogicalW = fPanelW;
++	fLogicalH = fPanelH;
++	if (!native && fPanelW <= 1125 && fPanelH <= 2436) {
++		fLogicalW = 1125;
++		fLogicalH = 2436;
++	}
++	fOffX = (fLogicalW - fPanelW) / 2;
++	fOffY = (fLogicalH - fPanelH) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -458,8 +471,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x > fPanelW - 1 ? fPanelW - 1 : x);
++	y = y < 0 ? 0 : (y > fPanelH - 1 ? fPanelH - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+@@ -472,8 +485,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fPanelW - 1 - SWEET_TOUCH_EDGE_PX ||
++		    y < SWEET_TOUCH_EDGE_PX || y > fPanelH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

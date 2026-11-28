@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..1288a1c
+index 0000000..3eaeaab
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,898 @@
+@@ -0,0 +1,902 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -67,6 +67,7 @@ index 0000000..1288a1c
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +/* bsd/dev/sweet_keys.c, sweet_sample.c, sweet_usb.c */
 +extern void sweet_keys_init(void);
++extern void sweet_touch_init(void);
 +extern void sweet_sample_start(void);
 +extern void sweet_usb_probe(void);
 +extern int hz;
@@ -869,10 +870,13 @@ index 0000000..1288a1c
 +	 * observer channel). The SDM670 arbiter is at the same addresses and
 +	 * the PM660 PON block (SID 0, 0x800: power = KPDPWR, volume down =
 +	 * RESIN) matches; its volume-up GPIO lookup finds nothing here and is
-+	 * skipped. sweetkeys=0 turns it off. No touch driver yet: sweet_touch.c
-+	 * votes a sweet-only RPMh regulator and must not run on this board.
++	 * skipped. sweetkeys=0 turns it off. Touch: in a BONITO build
++	 * sweet_touch.c runs its Pixel 3a (Synaptics RMI4) path only, never
++	 * sweet's RPMh regulator vote; it starts 45 s after boot
++	 * (sweettouchdelay), sweettouch=0 turns it off.
 +	 */
 +	sweet_keys_init();
++	sweet_touch_init();
 +	/*
 +	 * Diagnostics the sweet UFS root starts as well: the process sampler
 +	 * (boot-arg sweetsample) and the USB probe (sweetusb=1 reports the
