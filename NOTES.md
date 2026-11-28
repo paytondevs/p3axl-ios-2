@@ -1,6 +1,6 @@
 # Sargo (Pixel 3a, non-XL) track — 2026-11-27 (read first)
 
-## >>> HANDOFF 2026-11-28 (latest, read first): iOS 16.7 runs on sargo (8 cores, touch, keys, live USB log) but slowly; next image has 50 MHz storage, I/O statistics and a touch power-up fix, not booted (milestone block further down) <<<
+## >>> HANDOFF 2026-11-28 (latest, read first): iOS 16.7 runs on sargo (8 cores, touch, keys, live USB log); storage measured at 6 MB/s and saturated (a sleeping poll per block), fix built, not booted (milestone block further down) <<<
 
 State: XNU boots on sargo from md0 and reads `userdata` over eMMC (results below). As of this note `userdata` still holds **Android's data; nothing has been flashed or erased by the agent** (the user was given the flash command, see below). What this session added, all local, **none of it run on the phone yet**:
 
@@ -102,7 +102,17 @@ Not working / rough (user report + log):
 - **Shim delays:** the pre-jump pause is 2 s (10 s with the word `shimhold` on the command line) and the LIVE counter runs twice instead of six times: about 11 s less per boot.
 - Kernel `xnu/out-local` sha256 `202296ac04a9237dc37dde1d216331931f2c3099179aeca8a97c4c8d117a4f16`. Images: `shim/out/sargo-ios-boot-fast8.img` `59b9ebe6…b969` (`cpus=8`) and `shim/out/sargo-ios-boot-fast.img` `86896a98…68dc` (`cpus=6`); `shim/out/sargo-ios-boot-smp.img` `65db1c73…` (old kernel, 19.2 MHz, 6 cores) remains the known-good fallback.
 
-**Now with the user:** `tools/sargo-usblog.sh` running, boot `sargo-ios-boot-fast8.img`. Read: shim screen `EMMC hs` line (photo only if something fails), `BONITO SDHCI: 10 s:` lines (MB/s and where the time goes), any `BONITO SDHCI: … failed` lines (then go back to 19.2 MHz with `emmchs=0`), `SWEET TOUCH: touch power …` line.
+**Storage is THE bottleneck, measured (2026-11-28, `sargo-ios-boot-fast8.img` `59b9ebe6…`, log `logs/live-20261128-034102.txt`).** Touch works again (`PM660 GPIO12 … read 1`, `touch power switched on (writes 1, 0 SPMI retries)`, `selected Synaptics RMI4 F12`; the user first reported it dead because the driver only started 45 s after boot). Early boot this time: `hello` → `Early boot complete` 42 s. No `BONITO SDHCI: … failed` lines. The new statistics, one line per 10 s:
+- `read 1318 cmds 54512 KiB 9288 ms, write 145 cmds 1235 KiB 92 ms, lock wait 57 ms, longest cmd 21 ms`
+- `read 777 cmds 61976 KiB 9984 ms, write 23 cmds 205 KiB 17 ms, lock wait 430734 ms, longest cmd 21 ms`
+- … every following interval the same: **about 62 MiB read in ~9.98 s of read time, i.e. the card busy 100 % of the time at 6.2 MB/s, with 210-430 s of summed mutex wait per 10 s (20-43 threads queued at any moment)**; 664 MiB read and 5 MiB written by ~110 s after `hello`. Writes are cheap (≈0.6 ms per command).
+- This is also what the user saw as "moments where nothing happens in the log, usually when a bunch of things are being exec'd", and it explains the wandering early-boot stalls: whichever process needs the disk waits behind everything else.
+- **Cause (arithmetic + XNU behaviour, not yet confirmed by a faster run):** 85 µs per 512-byte block whatever the command size. The PIO loop waits for each block with `sdhci_wait()`, whose polling used `delay(1)`; XNU's `delay()` of 1 µs does not spin for 1 µs, it sleeps the thread on a timer. The bus speed never mattered, so whether the shim's 50 MHz mode engaged cannot be told from this log.
+- **Fix (0086, built, NOT booted):** `sdhci_wait_us()` spins on INT_STATUS for up to 2 ms (`mach_absolute_time`) before falling back to the sleeping poll; the init now prints `BONITO SDHCI: host control 0x…, card clock rcg cfg 0x… (high-speed timing|legacy timing)`. Expected per block: bus time (≈11 µs at 50 MHz, ≈27 µs at 19.2 MHz) plus 128 MMIO reads. One core spins while a transfer runs.
+- `sweettouchdelay` default is 3 s in BONITO builds (0090), so touch is ready before the lock screen.
+- Kernel `xnu/out-local` sha256 `6177e0fed70c7c47f603b9c7e60df172aac8b96255cfd7eb9cda68e11ba0d3bf`. Images: `shim/out/sargo-ios-boot-fast8.img` `8a1894ca…677b` (`cpus=8`), `shim/out/sargo-ios-boot-fast.img` `a9e04401…ba3a` (`cpus=6`).
+
+**Now with the user:** boot `sargo-ios-boot-fast8.img` with the log running. Read the `10 s:` lines (MB/s = KiB / ms), the `host control` line, and any `failed` lines.
 
 Other known gaps: eMMC transfers are PIO (no DMA) and at most 50 MHz (HS200/HS400 need tuning), MX TURBO vote missing (top L3 step unused), no volume-up key, no persistent on-flash log (the USB live log replaces it), patches 0087-0090 have never been through CI (local relink only), `.github/workflows/shim.yml` and the README still describe the old flow.
 

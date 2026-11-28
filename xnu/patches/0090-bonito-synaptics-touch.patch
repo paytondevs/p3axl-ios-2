@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 03defe6..4bfeb64 100644
+index 03defe6..bbc0dd4 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -28,6 +28,11 @@ void sweet_touch_init(void);
@@ -14,7 +14,7 @@ index 03defe6..4bfeb64 100644
  #define TOUCH_GPIO_IO(n)  (TOUCH_GPIO_CFG(n) + 4u)
  #define TOUCH_MAX        10u
  #define TOUCH_GOODIX     1
-@@ -545,6 +550,393 @@ touch_se_init(void)
+@@ -545,10 +550,402 @@ touch_se_init(void)
  	return true;
  }
  
@@ -408,7 +408,16 @@ index 03defe6..4bfeb64 100644
  static void
  touch_thread(void *arg, wait_result_t result)
  {
-@@ -560,7 +952,7 @@ touch_thread(void *arg, wait_result_t result)
++#if defined(ARM64_BOARD_CONFIG_BONITO)
++	/* Proven on the Pixel 3a: no reason to keep the screen dead for 45 s. */
++	unsigned delay_s = 3;
++#else
+ 	unsigned delay_s = 45;
++#endif
+ 	(void)arg;
+ 	(void)result;
+ 	/*
+@@ -560,7 +957,7 @@ touch_thread(void *arg, wait_result_t result)
  	touch_wait(delay_s * 1000u);
  	printf("SWEET TOUCH: mapping GCC/TLMM/SE7\n");
  	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000);
@@ -417,7 +426,7 @@ index 03defe6..4bfeb64 100644
  	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
  	if (!st.gcc || !st.gpio || !st.se) {
  		printf("SWEET TOUCH: MMIO mapping failed\n");
-@@ -569,6 +961,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -569,6 +966,14 @@ touch_thread(void *arg, wait_result_t result)
  	if (!touch_clocks() || !touch_se_init()) {
  		goto out;
  	}

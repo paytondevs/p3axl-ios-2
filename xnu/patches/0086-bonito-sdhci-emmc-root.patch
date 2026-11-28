@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..3179ba9
+index 0000000..f689504
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,1064 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -273,10 +273,35 @@ index 0000000..3179ba9
 +	w32(SDHCI_INT_STATUS, 0xffffffffu);
 +}
 +
-+/* Wait until one of the bits in want is set in INT_STATUS; errors win. */
++/*
++ * Wait until one of the bits in want is set in INT_STATUS; errors win.
++ *
++ * The first 2 ms are a pure spin on the status register. delay(1) is not a
++ * 1 us pause: XNU puts the thread to sleep on a timer, and the PIO loops
++ * wait once per 512-byte block. Measured on sargo 2026-11-28 with the
++ * statistics below: 85 us per block = 6 MB/s whatever the bus speed, the
++ * card 100 % busy and dozens of threads queued on the mutex. Only waits
++ * that outlast the spin (card busy after a write, a slow first block) fall
++ * back to sleeping polls.
++ */
 +static int
 +sdhci_wait_us(uint32_t want, uint32_t timeout_us)
 +{
++	uint64_t spin;
++	nanoseconds_to_absolutetime(2 * NSEC_PER_MSEC, &spin);
++	for (uint64_t end = mach_absolute_time() + spin;;) {
++		uint32_t st = r32(SDHCI_INT_STATUS);
++		if (st & (INT_ERROR | INT_ERROR_MASK)) {
++			es.last_error = st;
++			return EIO;
++		}
++		if (st & want) {
++			return 0;
++		}
++		if (mach_absolute_time() >= end) {
++			break;
++		}
++	}
 +	for (uint32_t us = 0; us < timeout_us; us++) {
 +		uint32_t st = r32(SDHCI_INT_STATUS);
 +		if (st & (INT_ERROR | INT_ERROR_MASK)) {
@@ -922,6 +947,10 @@ index 0000000..3179ba9
 +	uint32_t cqcfg = *(volatile uint32_t *)(cq + CQCFG);
 +	printf("BONITO SDHCI: host version 0x%04x, caps 0x%08x, present 0x%08x, cqcfg 0x%08x\n",
 +	    r16(SDHCI_HOST_VERSION), r32(SDHCI_CAPABILITIES), r32(SDHCI_PRESENT_STATE), cqcfg);
++	/* What the shim set up: host control 0x20 = 8-bit, 0x04 = high speed; RCG source/divider. */
++	printf("BONITO SDHCI: host control 0x%08x, card clock rcg cfg 0x%08x (%s)\n",
++	    r32(SDHCI_HOST_CONTROL), g32(GCC_SDCC1_APPS_RCG + 4),
++	    (r32(SDHCI_HOST_CONTROL) & 0x04) ? "high-speed timing" : "legacy timing");
 +	if (cqcfg & 1) {
 +		es.step = "cqe-enabled";
 +		printf("BONITO SDHCI: command queueing left enabled by the bootloader; not touching the host\n");
