@@ -25,6 +25,8 @@
 #   SARGO_LOADER=FILE       loader.efi to put in the XNUP container
 #   SARGO_SHIM_CODE=FILE    raw code placed right after the 64-byte ARM64
 #                           header instead of BootShim + FD + XNUP
+#   SARGO_KERNEL=FILE       XNU kernel to pack (default xnu/out/, the CI build;
+#                           xnu/out-local/ is tools/xnu-relink.sh's output)
 #   SARGO_SHIM_IMAGE=FILE   a complete ARM64 Image (shim/build.sh: the
 #                           restored direct-boot shim) used as the kernel;
 #                           the SWEETXNU payload becomes the boot ramdisk
@@ -38,7 +40,7 @@ WORK="$OUT/sargo-work"
 DONOR=${1:?usage: uefi/pack-sargo.sh DONOR_BOOT.img [RAMDISK] [CMDLINE]}
 RAMDISK=${2:-}
 CMDLINE=${3:-debug=0xc serial=3 cpus=1 rd=md0 -v keepsyms=1}
-KERNEL="$ROOT/xnu/out/kernel.development.bonito"
+KERNEL=${SARGO_KERNEL:-$ROOT/xnu/out/kernel.development.bonito}
 PREBUILT="$ROOT/uefi/out/Image"
 FD="$ROOT/uefi/out/SILICIUM_UEFI.fd"
 LOADER=${SARGO_LOADER:-$ROOT/uefi/out/loader.efi}

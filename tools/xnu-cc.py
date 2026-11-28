@@ -18,6 +18,10 @@ Env: XNU_CC_DXB     CI checkout path of dxb/ in the log (default: the ios-sweet 
                     _CFLAGS_ADD in the xnu Makefiles: -U/-include after -D)
      XNU_CC_OBJDIR  emit real objects there instead of a syntax-only check
                     (then: llvm-nm for undefined symbols = link errors)
+     XNU_CC_NATIVE  1 = the compiler is Apple clang (knows the xnu builtins):
+                    keep CI's own -arch/min-version flags and add no
+                    workaround defines. Use this for objects that get linked
+                    into a kernel (tools/xnu-relink.sh).
 """
 import concurrent.futures as cf, os, re, shlex, subprocess, sys
 from collections import Counter
@@ -97,10 +101,17 @@ def run(item, bt, cdirs):
     src, (kind, args) = item
     objdir = os.environ.get('XNU_CC_OBJDIR')
     mode = ['-c', '-o', os.path.join(objdir, src.replace(CI_DXB + '/xnu/', '').replace('/', '__') + '.o')] if objdir else ['-fsyntax-only']
-    new = [CLANG if kind == 'clang' else CLANG + '++', '-target', 'arm64-apple-macos14.0', *mode,
-           # Apple clang-only builtins (kalloc_type); values only matter for codegen
-           '-D__builtin_xnu_type_signature(...)=""', '-D__builtin_xnu_type_summary(...)=0',
-           '-D__builtin_xnu_types_compatible(...)=1'] + os.environ.get('XNU_CC_EXTRA', '').split()
+    native = os.environ.get('XNU_CC_NATIVE') == '1'
+    compiler = CLANG if kind == 'clang' else CLANG + '++'
+    if native:
+        new = [compiler, *mode]
+    else:
+        new = [compiler, '-target', 'arm64-apple-macos14.0', *mode,
+               # Apple clang-only builtins (kalloc_type); values only matter for codegen
+               '-D__builtin_xnu_type_signature(...)=""', '-D__builtin_xnu_type_summary(...)=0',
+               '-D__builtin_xnu_types_compatible(...)=1']
+    new += os.environ.get('XNU_CC_EXTRA', '').split()
+    drop_with_arg = DROP_WITH_ARG - {'-arch'} if native else DROP_WITH_ARG
     skip = False
     for a in args:
         if skip:
@@ -108,7 +119,7 @@ def run(item, bt, cdirs):
             continue
         if a in DROP:
             continue
-        if a in DROP_WITH_ARG:
+        if a in drop_with_arg:
             skip = True
             continue
         a = CI_SDK_PLATFORM.sub(os.path.join(bt, 'sdk-kernel-platform/platform'), a)
