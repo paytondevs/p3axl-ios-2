@@ -15,7 +15,7 @@
     "android_release": "12",
     "android_build": "SP2A.220505.008",
     "android_security_patch": "2022-05-05",
-    "bootloader_state": "locked (ro.boot.flash.locked=1, verifiedbootstate green)",
+    "bootloader_state": "unlocked by the user 2026-11-27 (fastboot flashing unlock; userdata wiped)",
     "oem_unlock_allowed": true,
     "active_slot": "_a",
     "dtb_index": 0,
@@ -25,22 +25,24 @@
     "display_density": 440,
     "touch_input_device": "synaptics_dsx",
     "touch_raw_axes": {
-      "x": [0, 1079],
-      "y": [0, 2219]
+      "x": [
+        0,
+        1079
+      ],
+      "y": [
+        0,
+        2219
+      ]
     },
-    "button_input_devices": ["gpio-keys", "qpnp_pon"],
+    "button_input_devices": [
+      "gpio-keys",
+      "qpnp_pon"
+    ],
     "android_memtotal_kib": 3678616,
     "data_used_gib_approx": 7.2
   },
-  "assumed_same_as_bonito_unverified": [
-    "physical RAM banks, reserved holes and the 0xa6000000-0xf0000000 XNU window (MemTotal is identical)",
-    "continuous splash at 0x9c000000 and its pixel format/stride",
-    "SDE_CTL0_START kickoff register 0x0ae0201c",
-    "GICv3, timer, PSCI and CPU topology (same SoC)",
-    "Synaptics DSX on GENI I2C 0xa84000 @0x20"
-  ],
   "differences_from_bonito": {
-    "panel": "1080x2220 (bonito 1080x2160); panel model not yet read from the live FDT (needs a root recovery shell)",
+    "panel": "Samsung s6e3fa7 1080x2220 (bonito: sofef00 1080x2160)",
     "touch_y_max": 2219,
     "dtbo_index": 9
   },
@@ -48,9 +50,107 @@
     "adt_profile": "tools/mkadt.py --sargo",
     "boot_image_packer": "uefi/pack-sargo.sh DONOR_BOOT.img (reuses prebuilt Mu-Silicium shim/FD and loader.efi)",
     "xnu_kernel": "BONITO kernel from paytondevs/p3axl-ios-2 CI run 46100073940 (commit e251cac9), sha256 48ccd5cd05196194cf9f379c4e29373d13559393d16207efc8a2c6a55dae3f72",
-    "boot_image_built_with_real_donor": false,
+    "boot_image_built_with_real_donor": true,
     "fastboot_boot_tested": false,
     "partitions_flashed_or_erased_by_host": false,
-    "primary_blocker": "bootloader is locked; fastboot boot needs `fastboot flashing unlock`, which wipes userdata"
+    "primary_blocker": "first fastboot boot of shim/out/sargo-boot.img not yet attempted",
+    "boot_image": "shim/out/sargo-boot.img from uefi/pack-sargo.sh recovery/twrp-3.7.1_12-1-sargo.img (2026-11-27): header/DTB/ramdisk/AVB identical to TWRP except kernel; sha256 3d1706083783b60bb6257d8b2a765745567a107e39cf908228a09325a067878c"
+  },
+  "live_device_tree": {
+    "source": "official twrp-3.7.1_12-1-sargo.img (sha256 82133ef23effdc4787bc1f08a7854c96638b5d074421c226c02602630f231665, matches TeamWin) booted with fastboot boot; /sys/firmware/fdt and /proc/iomem kept under ignored research/sargo/",
+    "fdt_version": 17,
+    "fdt_bytes": 449923,
+    "dtbo_index": 9,
+    "memory_banks_inclusive": [
+      [
+        "0x80000000",
+        "0xffffffff"
+      ],
+      [
+        "0x100000000",
+        "0x17e2bffff"
+      ]
+    ],
+    "system_ram_segments_inclusive": [
+      [
+        "0x80000000",
+        "0x856fffff"
+      ],
+      [
+        "0x85d00000",
+        "0x85dfffff"
+      ],
+      [
+        "0x85f00000",
+        "0x85fbffff"
+      ],
+      [
+        "0x88f00000",
+        "0x8aafffff"
+      ],
+      [
+        "0x97a17000",
+        "0x9e3fffff"
+      ],
+      [
+        "0x9f800000",
+        "0xa17fffff"
+      ],
+      [
+        "0xa1c11000",
+        "0x17e2bffff"
+      ]
+    ],
+    "reserved_memory_check": "no fixed reserved-memory region overlaps the UEFI ranges (0x80000000+0x5700000, 0x9f800000+0x800000, 0xa2000000+0x4000000), the XNU window 0xa6000000-0xf0000000 or the XNUP payload 0xf0000000-0xf4000000; 7 dynamic (Linux-allocated) pools have no fixed reg",
+    "continuous_splash_reservation": {
+      "base": "0x9c000000",
+      "size_bytes": "0x2400000"
+    },
+    "active_panel": {
+      "vendor": "Samsung",
+      "model": "s6e3fa7",
+      "dt_node": "qcom,mdss_dsi_s6e3fa7_sdc_1080p_cmd",
+      "mode": "DSI command mode",
+      "resolution": "1080x2220",
+      "refresh_hz": 60,
+      "bits_per_pixel": 24,
+      "color_order": "rgb_swap_rgb",
+      "te_pin_select": 1,
+      "topology": "1 LM, no DSC, 1 interface",
+      "reset_gpio": "0x4b"
+    },
+    "emmc_host": {
+      "compatible": "qcom,sdhci-msm-v5",
+      "register_base": "0x7c4000",
+      "bus_width_bits": 8,
+      "status": "ok"
+    },
+    "touch_controller": {
+      "compatible": "synaptics,dsx-i2c",
+      "i2c_controller_base": "0xa84000",
+      "i2c_address": "0x20",
+      "irq_gpio": "0x7d",
+      "reset_gpio": "0x63",
+      "switch_gpio": "0x87"
+    }
+  },
+  "verified_same_as_bonito": [
+    "System RAM segments and memory banks (identical)",
+    "cont_splash_region base/size",
+    "eMMC host",
+    "Synaptics DSX wiring"
+  ],
+  "still_unverified": [
+    "ABL splash pixel format/stride as seen by the panel (UEFI writes 32 bpp, stride 4320; panel link is 24 bpp)",
+    "SDE_CTL0_START kickoff 0x0ae0201c refresh on this panel",
+    "XNU early boot on either phone"
+  ],
+  "twrp_boot_image_profile": {
+    "header_version": 2,
+    "os_version": "99.87.36 / 2099-12",
+    "lz4_frame": "04 22 4d 18 64 70 b9 (4 MiB independent blocks, content checksum), same as bonito TWRP",
+    "arm64_image": "text_offset 0x80000, image_size 0x3a84000, flags 0xa",
+    "prefooter_bytes": 51810304,
+    "avb_partition_size": 67108864
   }
 }
