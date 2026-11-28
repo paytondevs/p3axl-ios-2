@@ -164,9 +164,22 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 
 static uintptr_t find_gicr(void);
 
+#ifdef KICK_LAB
+static volatile uint32_t lab_kicked;
+#endif
+
 void secondary_main(uint64_t idx)
 {
 	sec_mpidr[idx] = rsr("mpidr_el1") | (1ULL << 63);
+#ifdef KICK_LAB
+	if (idx == 1) {
+		delay_ms(7000);
+		con_kick_now();
+		lab_kicked = 1;
+		__asm__ volatile("dsb sy" ::: "memory");
+		smc(PSCI_CPU_OFF, 0, 0, 0);
+	}
+#endif
 	if (idx == 1) {
 		uintptr_t r = find_gicr();
 		if (r) {
@@ -381,24 +394,59 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Refresh lab v3 (2026-11-27). v1: no refresh after the first CTL_START
-	 * (START or FLUSH+START, first retry at 3 s). v2: PP0/PP1 autorefresh at
-	 * 3 s/9 s did nothing either. Is it "only the first START" or "only
-	 * shortly after ABL's handoff"? Flash the top quarter (4 MiB) black/white
-	 * every ~250 ms right away, then at ~5 s draw a text screen with the
-	 * 32 bpp / 4352 defaults (also a format check), reboot at ~12 s.
+	 * Lab v4 (2026-11-27): register readout in the one frame we get.
+	 * Labs v1-v3: only the first CTL_START after ABL shows (a second one
+	 * 230 ms later did not). So CPU0 never kicks: it draws, reads registers
+	 * from safest to riskiest and draws each value at once; CPU1 (PSCI
+	 * CPU_ON) waits 7 s and does the single kick, so a read that hangs CPU0
+	 * still leaves everything drawn before it visible. CPU0 kicks itself at
+	 * ~10 s if CPU1 never did. Reboot at ~25 s.
 	 */
-	for (int i = 0; i < 8; i++) {
-		con_fill_raw(0x400000, (i & 1) ? 0 : ~0ULL);
-		con_kick();
-		delay_ms(230);
-	}
-	delay_ms(2500);
+	con_kick_enabled = 0;
 	con_clear(BLACK);
-	con_str("LAB3", "text at ~5 s after handoff");
-	con_str("FORMAT", "32 bpp, stride 4352 (default)");
-	con_str("ABCDEFG", "0123456789 the quick brown fox");
-	con_hold_s(7);
+	con_str("LAB4", "regs, one kick by cpu1 at 7s");
+	int64_t on = smc(PSCI_CPU_ON, 0x100, (uintptr_t)secondary_entry, 1);
+	con_hex2("CPU_ON", "cpu1=", (uint32_t)on, "el=", (uint32_t)(rsr("currentel") >> 2));
+	/* display clock controller branch registers: bit 31 = CLK_OFF */
+	con_hex2("CC mdp", "", rd32(0x0af0200cUL), "vsync=", rd32(0x0af02024UL));
+	con_hex2("CC pclk", "", rd32(0x0af02004UL), "byte=", rd32(0x0af02028UL));
+	con_hex2("CC bint", "", rd32(0x0af0202cUL), "esc=", rd32(0x0af02038UL));
+	con_hex2("CC ahb", "", rd32(0x0af04004UL), "axi=", rd32(0x0af04008UL));
+	/* CTL0 */
+	con_hex2("CTL lm0", "", rd32(0x0ae02000UL), "top=", rd32(0x0ae02014UL));
+	con_hex2("CTL fl", "", rd32(0x0ae02018UL), "st=", rd32(0x0ae0201cUL));
+	con_hex2("CTL ext", "", rd32(0x0ae02040UL), "ext2=", rd32(0x0ae02070UL));
+	/* PP0 tear check */
+	con_hex2("PP0 te", "", rd32(0x0ae71000UL), "vs=", rd32(0x0ae71004UL));
+	con_hex2("PP0 ht", "", rd32(0x0ae71008UL), "pos=", rd32(0x0ae7101cUL));
+	uint32_t lc0 = rd32(0x0ae7102cUL);
+	delay_ms(100);
+	con_hex2("PP0 lc", "", lc0, "100ms=", rd32(0x0ae7102cUL));
+	con_hex2("PP0 olc", "", rd32(0x0ae71028UL), "ar=", rd32(0x0ae71030UL));
+	/* MDP top interrupts */
+	con_hex2("MDP int", "en=", rd32(0x0ae01010UL), "st=", rd32(0x0ae01014UL));
+	/* the pipes CTL0 stages (only those: an unclocked SSPP read hung v1) */
+	uint32_t lm = rd32(0x0ae02000UL), ext2 = rd32(0x0ae02070UL);
+	static const uint32_t poff[5] = { 0x5000, 0x7000, 0x25000, 0x27000, 0x29000 };
+	uint32_t pst[5] = { lm & 7, (lm >> 3) & 7, (lm >> 18) & 7, (lm >> 21) & 7, ext2 & 0xf };
+	for (int i = 0; i < 5; i++) {
+		if (!pst[i])
+			continue;
+		uintptr_t b = 0x0ae00000UL + poff[i];
+		char l[] = "SSPP0";
+		l[4] = '0' + i;
+		con_hex2(l, "sz=", rd32(b), "ad=", rd32(b + 0x14));
+		con_hex2(l, "st=", rd32(b + 0x24), "fm=", rd32(b + 0x30));
+	}
+	/* DSI0 controller (riskiest: needs its own AHB/esc clocks) */
+	con_hex2("DSI ver", "", rd32(0x0ae94000UL), "ctrl=", rd32(0x0ae94004UL));
+	con_hex2("DSI st", "", rd32(0x0ae94008UL), "mdp=", rd32(0x0ae94040UL));
+	con_hex2("DSI int", "", rd32(0x0ae94110UL), "clk=", rd32(0x0ae94118UL));
+	con_str("DONE", "all reads returned");
+	delay_ms(10000);
+	if (!lab_kicked)
+		con_kick_now();		/* CPU1 never kicked */
+	delay_ms(15000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
 	smc(PSCI_SYSTEM_RESET, 0, 0, 0);

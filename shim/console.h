@@ -64,7 +64,9 @@ extern uint32_t ctl0_regs[5];
  * Must run before anything else draws.
  */
 void con_init(void);
-void con_kick(void);
+void con_kick(void);			/* no-op while con_kick_enabled == 0 */
+void con_kick_now(void);
+extern int con_kick_enabled;
 void con_kick_flush(void);			/* CTL_FLUSH (known blocks) then CTL_START */
 void con_fill_raw(uint64_t bytes, uint64_t v);	/* fill from 0x9c000000, format-agnostic */
 void con_hold_s(unsigned s);

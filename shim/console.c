@@ -57,7 +57,16 @@ static uint64_t cntfrq(void)
 	return f ? f : 19200000;
 }
 
+int con_kick_enabled = 1;
+
 void con_kick(void)
+{
+	if (!con_kick_enabled)
+		return;
+	con_kick_now();
+}
+
+void con_kick_now(void)
 {
 	__asm__ volatile("dsb sy" ::: "memory");
 	*(volatile uint32_t *)SDE_CTL0_START = 1;
