@@ -65,6 +65,36 @@ void con_kick(void)
 	delay_ticks(cntfrq() / 50);	/* 20 ms: one 60 Hz command-mode transfer */
 }
 
+/*
+ * Linux's SDE command-mode kickoff writes CTL_FLUSH (latch the double-
+ * buffered pipe/mixer/interface registers) before CTL_START. Mask for the
+ * SDM670 blocks ABL may use: VIG0/1 (bits 0,1), LM0/1 (6,7), DMA0/1 (11,12),
+ * CTL (17), DMA2 (24), INTF0-3 (28-31).
+ */
+#define SDE_CTL0_FLUSH		(SDE_CTL0_BASE + 0x18)
+#define SDE_FLUSH_MASK		((1U << 0) | (1U << 1) | (1U << 6) | (1U << 7) | (1U << 11) | \
+				 (1U << 12) | (1U << 17) | (1U << 24) | (0xfU << 28))
+
+void con_kick_flush(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)SDE_CTL0_FLUSH = SDE_FLUSH_MASK;
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_kick();
+}
+
+void con_fill_raw(uint64_t bytes, uint64_t v)
+{
+	volatile uint64_t *f = (volatile uint64_t *)FB_BASE_DEFAULT;
+	for (uint64_t i = 0; i < bytes / 8; i++)
+		f[i] = v;
+}
+
+void con_hold_s(unsigned s)
+{
+	delay_ticks(cntfrq() * s);
+}
+
 static inline void put_px(uint32_t x, uint32_t y, uint32_t c)
 {
 	uintptr_t p = fb_base + (uintptr_t)y * fb_stride + (uintptr_t)x * fb_bpp;

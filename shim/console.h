@@ -65,6 +65,9 @@ extern uint32_t ctl0_regs[5];
  */
 void con_init(void);
 void con_kick(void);
+void con_kick_flush(void);			/* CTL_FLUSH (known blocks) then CTL_START */
+void con_fill_raw(uint64_t bytes, uint64_t v);	/* fill from 0x9c000000, format-agnostic */
+void con_hold_s(unsigned s);
 void con_clear(uint32_t bg);
 void con_skip(void);
 void con_str(const char *label, const char *s);

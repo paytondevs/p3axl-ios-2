@@ -21,7 +21,7 @@ case "$DONOR" in /*) ;; *) DONOR="$OLDPWD/$DONOR" ;; esac
 LD=$(command -v ld.lld || echo /opt/homebrew/opt/lld/bin/ld.lld)
 [ -x "$LD" ] || { echo "error: ld.lld not found (macOS: brew install lld)" >&2; exit 1; }
 CC="clang --target=aarch64-none-elf"
-CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-jump-tables -Wall -Wextra -DFB_H_DEFAULT=${FB_H_DEFAULT:-2220}"
+CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-jump-tables -Wall -Wextra -DFB_H_DEFAULT=${FB_H_DEFAULT:-2220} ${SHIM_CFLAGS:-}"
 mkdir -p out/shim
 objs=()
 for f in start.S shim.c console.c mmu.c fdt.c loader.c; do
@@ -73,5 +73,5 @@ print(f'shim: {len(img)} bytes of code/data, _end {end:#x}')
 assert end is not None and end < 0x3a84000, 'shim footprint exceeds image_size'
 EOF
 
-SARGO_SHIM_IMAGE="$PWD/out/shim/Image" SARGO_OUT=sargo-shim-boot.img \
+SARGO_SHIM_IMAGE="$PWD/out/shim/Image" SARGO_OUT=${SHIM_OUT:-sargo-shim-boot.img} \
 	../uefi/pack-sargo.sh "$DONOR" "${2:-}" "${3:-debug=0xc serial=3 cpus=1 rd=md0 -v keepsyms=1}"
