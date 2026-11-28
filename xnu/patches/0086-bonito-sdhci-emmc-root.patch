@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..2e4aca3
+index 0000000..e11df60
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,586 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -33,6 +33,13 @@ index 0000000..2e4aca3
 + *
 + * The host's command-queue engine (cmdq_mem 0x7c5000) must be disabled;
 + * if the bootloader left it enabled the driver refuses to touch the host.
++ *
++ * sargo 2026-11-28: registers answered and the lines were idle, but the
++ * first CMD18 never completed (ETIMEDOUT). So before the first command the
++ * driver turns on what a stopped card clock needs: the GCC SDCC1 ahb/apps/
++ * ice branches (gcc-sdm845.c, Pixel 3a kernel: 0x26008/0x26004/0x2600c) and
++ * the host's internal and SD clock enables (CLOCK_CONTROL 0x2c). A snapshot
++ * of every one of these goes into bonito_sdhci_diag() for the panic string.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -58,6 +65,15 @@ index 0000000..2e4aca3
 +#define SDHCI_CQ_BASE           0x007c5000UL
 +#define SDHCI_MAP_SIZE          0x1000UL
 +
++/* Global clock controller, SDCC1 block (GCC base 0x100000) */
++#define GCC_SDCC1_BASE          0x00126000UL
++#define GCC_SDCC1_APPS_CBCR     0x004
++#define GCC_SDCC1_AHB_CBCR      0x008
++#define GCC_SDCC1_ICE_CBCR      0x00c
++#define GCC_SDCC1_APPS_RCG      0x028   /* CMD_RCGR; CFG_RCGR at +4 */
++#define CBCR_CLK_OFF            (1u << 31)
++#define CBCR_CLK_ENABLE         (1u << 0)
++
 +/* SD Host Controller Simplified Specification register map */
 +#define SDHCI_BLOCK_SIZE        0x04    /* 16-bit */
 +#define SDHCI_BLOCK_COUNT       0x06    /* 16-bit */
@@ -67,9 +83,12 @@ index 0000000..2e4aca3
 +#define SDHCI_RESPONSE          0x10
 +#define SDHCI_BUFFER            0x20
 +#define SDHCI_PRESENT_STATE     0x24
++#define SDHCI_HOST_CONTROL      0x28    /* 32-bit view: host ctl, power, block gap, wakeup */
++#define SDHCI_CLOCK_CONTROL     0x2c    /* 16-bit */
 +#define SDHCI_SOFTWARE_RESET    0x2f    /* 8-bit */
 +#define SDHCI_INT_STATUS        0x30    /* normal [15:0], error [31:16], write 1 to clear */
 +#define SDHCI_INT_ENABLE        0x34    /* status enable (not interrupt signal enable) */
++#define SDHCI_HOST_CONTROL2     0x3c    /* 32-bit view: auto-CMD error [15:0], host control 2 [31:16] */
 +#define SDHCI_CAPABILITIES      0x40
 +#define SDHCI_HOST_VERSION      0xfe    /* 16-bit */
 +
@@ -93,6 +112,10 @@ index 0000000..2e4aca3
 +#define INT_ERROR               (1u << 15)
 +#define INT_ERROR_MASK          0xffff0000u
 +
++#define CLK_INT_EN              (1u << 0)
++#define CLK_INT_STABLE          (1u << 1)
++#define CLK_CARD_EN             (1u << 2)
++
 +#define RESET_CMD               (1u << 1)
 +#define RESET_DAT               (1u << 2)
 +
@@ -107,6 +130,10 @@ index 0000000..2e4aca3
 +
 +static struct {
 +	vm_offset_t hc;
++	vm_offset_t gcc;
++	const char *step;       /* last step attempted, for the diagnostic */
++	uint32_t gcc_before[3], gcc_after[3];   /* apps, ahb, ice CBCR */
++	uint32_t clk_before;
 +	uint64_t first_lba;     /* partition start, 512-byte LBA */
 +	uint64_t nsectors;      /* partition length in 512-byte sectors */
 +	uint32_t secsize;       /* logical block size presented to BSD */
@@ -115,6 +142,8 @@ index 0000000..2e4aca3
 +	bool ready;
 +	uint32_t last_error;    /* INT_STATUS of the last failed command */
 +} es;
++
++static char es_diag[320];
 +
 +static LCK_GRP_DECLARE(bonito_sdhci_grp, "bonito_sdhci");
 +static LCK_MTX_DECLARE(bonito_sdhci_lock, &bonito_sdhci_grp);
@@ -125,6 +154,69 @@ index 0000000..2e4aca3
 +static inline void w32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(es.hc + off) = v; }
 +static inline void w16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(es.hc + off) = v; }
 +static inline void w8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(es.hc + off) = v; }
++
++static inline uint32_t g32(uint32_t off) { return *(volatile uint32_t *)(es.gcc + off); }
++static inline void gw32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(es.gcc + off) = v; }
++
++/* Snapshot of the host and its clocks, shown in the root-mount panic. */
++const char *bonito_sdhci_diag(void);
++
++const char *
++bonito_sdhci_diag(void)
++{
++	if (es.hc == 0) {
++		return "host not mapped";
++	}
++	snprintf(es_diag, sizeof(es_diag),
++	    "step %s err 0x%x | v %04x cap %08x ps %08x hc %08x clk %04x>%08x hc2 %08x ie %08x is %08x"
++	    " | gcc apps %08x>%08x ahb %08x>%08x ice %08x>%08x rcg %08x/%08x",
++	    es.step ? es.step : "-", es.last_error, r16(SDHCI_HOST_VERSION), r32(SDHCI_CAPABILITIES),
++	    r32(SDHCI_PRESENT_STATE), r32(SDHCI_HOST_CONTROL), es.clk_before, r32(SDHCI_CLOCK_CONTROL),
++	    r32(SDHCI_HOST_CONTROL2), r32(SDHCI_INT_ENABLE), r32(SDHCI_INT_STATUS),
++	    es.gcc_before[0], es.gcc_after[0], es.gcc_before[1], es.gcc_after[1],
++	    es.gcc_before[2], es.gcc_after[2],
++	    es.gcc ? g32(GCC_SDCC1_APPS_RCG) : 0, es.gcc ? g32(GCC_SDCC1_APPS_RCG + 4) : 0);
++	return es_diag;
++}
++
++/* Turn on a GCC branch the bootloader may have switched off. */
++static void
++gcc_branch_on(uint32_t off, int i)
++{
++	uint32_t v = g32(off);
++	es.gcc_before[i] = v;
++	if (v & CBCR_CLK_OFF) {
++		gw32(off, v | CBCR_CLK_ENABLE);
++		for (uint32_t us = 0; us < 1000 && (g32(off) & CBCR_CLK_OFF); us++) {
++			delay(1);
++		}
++	}
++	es.gcc_after[i] = g32(off);
++}
++
++static void
++sdhci_clocks_on(void)
++{
++	es.step = "gcc";
++	gcc_branch_on(GCC_SDCC1_AHB_CBCR, 1);
++	gcc_branch_on(GCC_SDCC1_APPS_CBCR, 0);
++	gcc_branch_on(GCC_SDCC1_ICE_CBCR, 2);
++
++	es.step = "sdclk";
++	uint16_t clk = r16(SDHCI_CLOCK_CONTROL);
++	es.clk_before = clk;
++	if (!(clk & CLK_INT_EN)) {
++		w16(SDHCI_CLOCK_CONTROL, clk | CLK_INT_EN);
++		for (uint32_t us = 0; us < 20000 && !(r16(SDHCI_CLOCK_CONTROL) & CLK_INT_STABLE); us++) {
++			delay(1);
++		}
++		clk = r16(SDHCI_CLOCK_CONTROL);
++	}
++	if (!(clk & CLK_CARD_EN)) {
++		w16(SDHCI_CLOCK_CONTROL, clk | CLK_CARD_EN);
++	}
++	delay(100);
++}
 +
 +static void
 +sdhci_reset_lines(void)
@@ -445,23 +537,31 @@ index 0000000..2e4aca3
 +	int error;
 +
 +	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	es.step = "map";
 +	es.hc = ml_io_map(SDHCI_HC_BASE, SDHCI_MAP_SIZE);
++	es.gcc = ml_io_map(GCC_SDCC1_BASE, SDHCI_MAP_SIZE);
 +	vm_offset_t cq = ml_io_map(SDHCI_CQ_BASE, SDHCI_MAP_SIZE);
-+	if (es.hc == 0 || cq == 0) {
++	if (es.hc == 0 || es.gcc == 0 || cq == 0) {
 +		return ENOMEM;
 +	}
 +	uint32_t cqcfg = *(volatile uint32_t *)(cq + CQCFG);
 +	printf("BONITO SDHCI: host version 0x%04x, caps 0x%08x, present 0x%08x, cqcfg 0x%08x\n",
 +	    r16(SDHCI_HOST_VERSION), r32(SDHCI_CAPABILITIES), r32(SDHCI_PRESENT_STATE), cqcfg);
 +	if (cqcfg & 1) {
++		es.step = "cqe-enabled";
 +		printf("BONITO SDHCI: command queueing left enabled by the bootloader; not touching the host\n");
 +		return EBUSY;
 +	}
++	sdhci_clocks_on();
++	printf("BONITO SDHCI: clocks gcc apps %08x>%08x ahb %08x>%08x ice %08x>%08x, sd clock %04x>%04x\n",
++	    es.gcc_before[0], es.gcc_after[0], es.gcc_before[1], es.gcc_after[1],
++	    es.gcc_before[2], es.gcc_after[2], es.clk_before, r16(SDHCI_CLOCK_CONTROL));
 +	/* Status bits only latch when enabled; also enable all error bits. */
 +	w32(SDHCI_INT_ENABLE, r32(SDHCI_INT_ENABLE) | INT_CMD_COMPLETE | INT_XFER_COMPLETE |
 +	    INT_BUF_READ_READY | INT_ERROR_MASK);
 +	es.secsize = EMMC_SECTOR;
 +
++	es.step = "gpt";
 +	lck_mtx_lock(&bonito_sdhci_lock);
 +	error = sdhci_find_partition(want);
 +	lck_mtx_unlock(&bonito_sdhci_lock);
@@ -480,6 +580,7 @@ index 0000000..2e4aca3
 +	es.bdev = makedev(es.bmajor, 0);
 +	devfs_make_node(es.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
 +	devfs_make_node(makedev(es.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	es.step = "ready";
 +	es.ready = true;
 +	printf("BONITO SDHCI: \"%s\" at LBA 0x%llx, %llu MiB, read-only\n",
 +	    want, es.first_lba, es.nsectors * EMMC_SECTOR >> 20);
@@ -502,10 +603,10 @@ index 0000000..2e4aca3
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index e6c74aa..63bdf6b 100644
+index e6c74aa..84dd829 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -782,6 +782,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -782,6 +782,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  		*oflags = 0;
  		goto iofrootx;
  	}
@@ -515,10 +616,12 @@ index e6c74aa..63bdf6b 100644
 +//
 +	if (strcmp(rdBootVar, "emmcroot0") == 0) {
 +		extern int bonito_sdhci_rootdev(dev_t *dev);
++		extern const char *bonito_sdhci_diag(void);
 +		OSSafeReleaseNULL(matching);
 +		int emmc_error = bonito_sdhci_rootdev(root);
 +		if (emmc_error) {
-+			panic("IOFindBSDRoot: eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++			panic("IOFindBSDRoot: eMMC root %s unavailable: %d [%s]", rdBootVar, emmc_error,
++			    bonito_sdhci_diag());
 +		}
 +		strlcpy(rootName, rdBootVar, rootNameSize);
 +		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
