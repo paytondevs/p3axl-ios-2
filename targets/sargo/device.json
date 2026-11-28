@@ -53,7 +53,7 @@
     "boot_image_built_with_real_donor": true,
     "fastboot_boot_tested": true,
     "partitions_flashed_or_erased_by_host": false,
-    "primary_blocker": "performance: storage measured at 6.2 MB/s with the card 100 % busy (PIO loop slept per block; spin fix built, not booted); display is CPU-rendered at 1125x2436 (2x rendering not tried); no wallpaper (PosterBoard crashes)",
+    "primary_blocker": "performance: storage measured at 6 MB/s with the card 100 % busy (PIO register reads, at 50 MHz high-speed timing; ADMA2 reads built, not booted); display is CPU-rendered at 1125x2436 (2x rendering not tried); no wallpaper (PosterBoard crashes)",
     "boot_image": "shim/out/sargo-shim-boot.img sha256 b353257ab3ac69619bdacb2d0508e16a70bfd1d614d07c9e0dad46c30a1fd643 (commit 09b3358)",
     "boot_path": "direct-boot shim (shim/build.sh), no UEFI; display via ABL's PP0 autorefresh, never CTL_START",
     "xnu_boots": "2026-11-27: XNU 8796 BONITO kernel boots to the md0 test init (PID 1 prints 'SWEET init: still alive'); cpus=1",

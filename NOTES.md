@@ -1,6 +1,6 @@
 # Sargo (Pixel 3a, non-XL) track — 2026-11-27 (read first)
 
-## >>> HANDOFF 2026-11-28 (latest, read first): iOS 16.7 runs on sargo (8 cores, touch, keys, live USB log); storage measured at 6 MB/s and saturated (a sleeping poll per block), fix built, not booted (milestone block further down) <<<
+## >>> HANDOFF 2026-11-28 (latest, read first): iOS 16.7 runs on sargo (8 cores, touch, keys, live USB log); storage is saturated at 6 MB/s because reads are PIO; DMA reads built, not booted (milestone block further down) <<<
 
 State: XNU boots on sargo from md0 and reads `userdata` over eMMC (results below). As of this note `userdata` still holds **Android's data; nothing has been flashed or erased by the agent** (the user was given the flash command, see below). What this session added, all local, **none of it run on the phone yet**:
 
@@ -112,9 +112,13 @@ Not working / rough (user report + log):
 - `sweettouchdelay` default is 3 s in BONITO builds (0090), so touch is ready before the lock screen.
 - Kernel `xnu/out-local` sha256 `6177e0fed70c7c47f603b9c7e60df172aac8b96255cfd7eb9cda68e11ba0d3bf`. Images: `shim/out/sargo-ios-boot-fast8.img` `8a1894ca…677b` (`cpus=8`), `shim/out/sargo-ios-boot-fast.img` `a9e04401…ba3a` (`cpus=6`).
 
-**Now with the user:** boot `sargo-ios-boot-fast8.img` with the log running. Read the `10 s:` lines (MB/s = KiB / ms), the `host control` line, and any `failed` lines.
+**The spin fix changed nothing; the limit is PIO itself (2026-11-28, `sargo-ios-boot-fast8.img` `8a1894ca…`, second boot in `logs/live-20261128-034102.txt`).** `BONITO SDHCI: host control 0x00000b24, card clock rcg cfg 0x00000117 (high-speed timing)`: **the shim's 50 MHz high-speed mode is engaged** (8-bit + high-speed bits, GPLL0 / 12) and iOS boots on it with no error lines. Yet `read 1103 cmds 40865 KiB 6977 ms` = 5.9 MB/s, still 85 µs per block, with the per-block wait now spinning. So the previous entry's cause (the sleeping `delay(1)`) was wrong, or at least not the limit. Writes in the same logs cost 37 µs per block. Inference (not measured directly): each read of the SDHCI data register takes about 0.66 µs through the slow register bus, 128 of them per block; the card and the bus are not the limit. The user keeps seeing "moments where nothing happens" in the log: that is this.
+- **Fix (0086, built, NOT booted): reads by ADMA2.** `sdhci_read_dma()`: 64-bit ADMA2 (host control DMA select `0x18`, 12-byte descriptors as Linux uses in v3 mode; caps `0x742dc8b2` has ADMA2 bit 19 and 64-bit bit 28, no SDMA; the FDT node has `qcom,large-address-bus` and no `iommus`), descriptor table address at `0x58/0x5c`, 32 KiB per descriptor, a 128 KiB bounce buffer plus one descriptor page from `kmem_alloc_contig`, `flush_dcache64` around the transfer, then a copy to the caller. **Writes stay on the proven PIO path.** `sdhci_dma_setup()` runs at init under the lock: 96 sectors read by PIO and by DMA must be identical, a single sector too, and a 256-sector DMA read must complete and match; otherwise the driver stays on PIO (`DMA self-test failed (…)`). On success: `BONITO SDHCI: reads by ADMA2 (buffer at 0x…): self-test passed, 128 KiB in N us`. A failing DMA read at run time falls back to PIO for that request; three failures disable DMA. `emmcdma=0` skips it. Unknown: whether the bus path for the controller's DMA is still clocked after ABL (the self-test will tell).
+- Kernel `xnu/out-local` sha256 `09792cde640beb1f0bcb60463bed6bdf7d67b1bf6f6bfedbdd421ef27cc12500`. Images: `shim/out/sargo-ios-boot-fast8.img` `e1988233…3845` (`cpus=8`), `shim/out/sargo-ios-boot-fast.img` `af2b6610…abf4` (`cpus=6`).
 
-Other known gaps: eMMC transfers are PIO (no DMA) and at most 50 MHz (HS200/HS400 need tuning), MX TURBO vote missing (top L3 step unused), no volume-up key, no persistent on-flash log (the USB live log replaces it), patches 0087-0090 have never been through CI (local relink only), `.github/workflows/shim.yml` and the README still describe the old flow.
+**Now with the user:** boot `sargo-ios-boot-fast8.img` with the log running. Read the `reads by ADMA2 …` or `DMA self-test failed …` line and the `10 s:` lines (MB/s = KiB / ms).
+
+Other known gaps: eMMC at most 50 MHz (HS200/HS400 need tuning) and writes are PIO, MX TURBO vote missing (top L3 step unused), no volume-up key, no persistent on-flash log (the USB live log replaces it), patches 0087-0090 have never been through CI (local relink only), `.github/workflows/shim.yml` and the README still describe the old flow.
 
 ## >>> MILESTONE 2026-11-27 (late): XNU boots to userspace on the Pixel 3a <<<
 

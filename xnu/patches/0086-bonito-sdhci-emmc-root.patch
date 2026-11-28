@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..f689504
+index 0000000..283dd69
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1241 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -61,8 +61,13 @@ index 0000000..f689504
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
 +#include <pexpert/pexpert.h>
 +#include <libkern/libkern.h>
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +
 +/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -103,7 +108,20 @@ index 0000000..f689504
 +#define SDHCI_INT_ENABLE        0x34    /* status enable (not interrupt signal enable) */
 +#define SDHCI_HOST_CONTROL2     0x3c    /* 32-bit view: auto-CMD error [15:0], host control 2 [31:16] */
 +#define SDHCI_CAPABILITIES      0x40
++#define SDHCI_ADMA_ADDRESS      0x58    /* 64-bit: descriptor table */
 +#define SDHCI_HOST_VERSION      0xfe    /* 16-bit */
++
++/* ADMA2 with 64-bit addresses (SDHCI v3 layout: 12-byte descriptors) */
++#define HC_DMA_MASK             0x18u   /* host control 1 [4:3] */
++#define HC_DMA_ADMA64           0x18u
++#define CAP_ADMA2               (1u << 19)
++#define CAP_64BIT               (1u << 28)
++#define TM_DMA                  (1u << 0)
++#define ADMA_VALID              0x01u
++#define ADMA_END                0x02u
++#define ADMA_TRAN               0x20u
++#define ADMA_DESC               12u
++#define DMA_CHUNK               0x8000u /* bytes per descriptor */
 +
 +#define TM_BLK_CNT_EN           (1u << 1)
 +#define TM_AUTO_CMD12           (1u << 2)
@@ -168,6 +186,10 @@ index 0000000..f689504
 +	int bmajor, cmajor;
 +	dev_t bdev;
 +	bool ready;
++	bool dma;               /* reads go through ADMA2 (self-test passed) */
++	vm_offset_t dma_va;     /* bounce buffer, then one page of descriptors */
++	uint64_t dma_pa;
++	uint32_t dma_fail;
 +	bool writable;          /* boot-arg emmcrw=1 / ufsrw=1 */
 +	bool cache_on;          /* EXT_CSD CACHE_CTRL: writes need FLUSH_CACHE */
 +	bool dirty;             /* written since the last flush */
@@ -396,6 +418,83 @@ index 0000000..f689504
 +	return error;
 +}
 +
++/*
++ * Reads by DMA. Taking the data out of the FIFO register by register (PIO,
++ * sdhci_data_in) is what limits this host: 85 us per 512-byte block = 6 MB/s
++ * on sargo at any bus speed (measured 2026-11-28 at 50 MHz high-speed
++ * timing, with and without sleeping between blocks), so every process that
++ * needs the disk queues behind it. With ADMA2 the controller stores the
++ * blocks in memory itself and only the end of the transfer is waited for.
++ *
++ * The card is read into a bounce buffer the driver owns (physically
++ * contiguous, cache flushed around the transfer: the device does not go
++ * through the CPU cache) and copied to the caller. Writes stay on PIO:
++ * they are a few MiB per minute and the PIO path is the proven one.
++ * dst == NULL leaves the data in the bounce buffer (self-test).
++ */
++#define DMA_BYTES               (MAX_BLOCKS_PER_CMD * EMMC_SECTOR)
++
++static int
++sdhci_read_dma(uint64_t lba, uint32_t nblk, uint8_t *dst)
++{
++	uint32_t bytes = nblk * EMMC_SECTOR, n = 0;
++	uint8_t *desc = (uint8_t *)(es.dma_va + DMA_BYTES);
++	uint64_t desc_pa = es.dma_pa + DMA_BYTES;
++	int error = sdhci_idle(true);
++
++	if (error) {
++		return error;
++	}
++	for (uint32_t off = 0; off < bytes; off += DMA_CHUNK, n++) {
++		uint32_t len = MIN(bytes - off, DMA_CHUNK);
++		uint16_t attr = (uint16_t)(ADMA_VALID | ADMA_TRAN | (off + len == bytes ? ADMA_END : 0));
++		uint16_t len16 = (uint16_t)len;
++		uint64_t pa = es.dma_pa + off;
++		memcpy(desc + ADMA_DESC * n, &attr, 2);
++		memcpy(desc + ADMA_DESC * n + 2, &len16, 2);
++		memcpy(desc + ADMA_DESC * n + 4, &pa, 8);
++	}
++	flush_dcache64((addr64_t)desc_pa, ADMA_DESC * n, TRUE);
++	flush_dcache64((addr64_t)es.dma_pa, bytes, TRUE);
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	w32(SDHCI_ADMA_ADDRESS, (uint32_t)desc_pa);
++	w32(SDHCI_ADMA_ADDRESS + 4, (uint32_t)(desc_pa >> 32));
++	w8(SDHCI_HOST_CONTROL, (uint8_t)((r8(SDHCI_HOST_CONTROL) & ~HC_DMA_MASK) | HC_DMA_ADMA64));
++	w16(SDHCI_BLOCK_SIZE, EMMC_SECTOR);
++	w16(SDHCI_BLOCK_COUNT, (uint16_t)nblk);
++	w32(SDHCI_ARGUMENT, (uint32_t)lba);
++	w16(SDHCI_TRANSFER_MODE, (uint16_t)(TM_DMA | TM_READ | TM_BLK_CNT_EN |
++	    (nblk > 1 ? (TM_MULTI | TM_AUTO_CMD12) : 0)));
++	w16(SDHCI_COMMAND, CMD_DATA_R1(nblk > 1 ? 18 : 17));
++
++	error = sdhci_wait(INT_CMD_COMPLETE);
++	if (error) {
++		goto fail;
++	}
++	w32(SDHCI_INT_STATUS, INT_CMD_COMPLETE);
++	if (r32(SDHCI_RESPONSE) & R1_ERRORS) {
++		es.last_error = r32(SDHCI_RESPONSE);
++		error = EIO;
++		goto fail;
++	}
++	error = sdhci_wait(INT_XFER_COMPLETE);
++	if (error) {
++		goto fail;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	flush_dcache64((addr64_t)es.dma_pa, bytes, TRUE);
++	if (dst != NULL) {
++		memcpy(dst, (const void *)es.dma_va, bytes);
++	}
++	return 0;
++
++fail:
++	printf("BONITO SDHCI: DMA read lba 0x%llx x%u failed (%d), status 0x%08x\n",
++	    lba, nblk, error, es.last_error);
++	sdhci_reset_lines();
++	return error;
++}
++
 +/* Read nblk 512-byte sectors starting at lba into dst (any alignment). */
 +static int
 +sdhci_read(uint64_t lba, uint32_t nblk, uint8_t *dst)
@@ -403,8 +502,82 @@ index 0000000..f689504
 +	if (nblk == 0 || nblk > MAX_BLOCKS_PER_CMD || lba > 0xffffffffULL) {
 +		return EINVAL;
 +	}
++	if (es.dma) {
++		if (sdhci_read_dma(lba, nblk, dst) == 0) {
++			return 0;
++		}
++		/* Read it the slow way; give up on DMA if it keeps failing. */
++		if (++es.dma_fail >= 3) {
++			es.dma = false;
++			printf("BONITO SDHCI: DMA disabled after %u failures, back to PIO\n", es.dma_fail);
++		}
++	}
 +	/* high-capacity eMMC: the argument is a sector address */
 +	return sdhci_data_in(nblk > 1 ? 18 : 17, (uint32_t)lba, nblk, dst);
++}
++
++/*
++ * Allocate the DMA area and prove the DMA path against PIO before using it:
++ * the same 96 sectors (two descriptors) read both ways must be identical,
++ * a single sector and a full 256-sector transfer must complete. Any failure
++ * leaves the driver on PIO. Boot-arg emmcdma=0 skips it. Lock held.
++ */
++static void
++sdhci_dma_setup(void)
++{
++	static uint8_t pio[96 * EMMC_SECTOR];
++	uint32_t want = 1, caps = r32(SDHCI_CAPABILITIES);
++	const char *why = NULL;
++
++	PE_parse_boot_argn("emmcdma", &want, sizeof(want));
++	if (!want) {
++		return;
++	}
++	if ((caps & (CAP_ADMA2 | CAP_64BIT)) != (CAP_ADMA2 | CAP_64BIT)) {
++		printf("BONITO SDHCI: host has no 64-bit ADMA2 (caps 0x%08x): PIO\n", caps);
++		return;
++	}
++	if (kmem_alloc_contig(kernel_map, &es.dma_va, round_page(DMA_BYTES + PAGE_SIZE), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("BONITO SDHCI: no DMA memory: PIO\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)es.dma_va);
++	if (pn == 0) {
++		return;
++	}
++	es.dma_pa = ptoa_64(pn);
++
++	uint64_t t0, t1, ns;
++	if (sdhci_data_in(18, (uint32_t)es.first_lba, 96, pio)) {
++		why = "PIO reference read";
++	} else if (sdhci_read_dma(es.first_lba, 96, NULL)) {
++		why = "96-sector DMA read";
++	} else if (memcmp((const void *)es.dma_va, pio, sizeof(pio)) != 0) {
++		why = "DMA data differs from PIO";
++	} else if (sdhci_read_dma(es.first_lba + 5, 1, NULL)) {
++		why = "single-sector DMA read";
++	} else if (memcmp((const void *)es.dma_va, pio + 5 * EMMC_SECTOR, EMMC_SECTOR) != 0) {
++		why = "single-sector DMA data differs";
++	} else {
++		t0 = mach_absolute_time();
++		if (sdhci_read_dma(es.first_lba, MAX_BLOCKS_PER_CMD, NULL)) {
++			why = "256-sector DMA read";
++		} else if (memcmp((const void *)es.dma_va, pio, sizeof(pio)) != 0) {
++			why = "256-sector DMA data differs";
++		}
++		t1 = mach_absolute_time();
++	}
++	if (why != NULL) {
++		printf("BONITO SDHCI: DMA self-test failed (%s, status 0x%08x): staying on PIO\n", why, es.last_error);
++		sdhci_reset_lines();
++		es.last_error = 0;
++		return;
++	}
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	es.dma = true;
++	printf("BONITO SDHCI: reads by ADMA2 (buffer at 0x%llx): self-test passed, 128 KiB in %llu us\n",
++	    es.dma_pa, ns / 1000);
 +}
 +
 +/* CMD13 SEND_STATUS: the card's R1 status word. */
@@ -968,6 +1141,10 @@ index 0000000..f689504
 +	es.step = "gpt";
 +	lck_mtx_lock(&bonito_sdhci_lock);
 +	error = sdhci_find_partition(want);
++	if (!error) {
++		es.step = "dma";
++		sdhci_dma_setup();
++	}
 +	lck_mtx_unlock(&bonito_sdhci_lock);
 +	if (error) {
 +		return error;
