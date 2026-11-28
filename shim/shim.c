@@ -381,25 +381,37 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Refresh lab (2026-11-27): shim v2 showed its first white frame and
-	 * nothing after. Is a second CTL_START ignored, and does CTL_FLUSH help?
-	 *   0-3 s white  START         (known to work)
-	 *   3-6 s black  START only    -> black: repeated START works
-	 *   6-9 s white  FLUSH+START
-	 *   9-12 s black FLUSH+START   -> black: FLUSH needed
-	 * then reboot into fastboot (proves nothing hung).
+	 * Refresh lab v2 (2026-11-27). Lab v1: after the first CTL_START no
+	 * frame reached the panel, START or FLUSH+START alike; code stayed alive.
+	 * Try SDE ping-pong autorefresh (Linux sde_hw_pingpong setup_autorefresh:
+	 * PP_AUTOREFRESH_CONFIG @ +0x30 = BIT(31) | frame_count): the pipeline
+	 * then re-fetches and sends a frame every panel TE on its own. Writes
+	 * only; no register reads (an unclocked read hung shim v1).
+	 *   0-3 s   white, START                (known to work)
+	 *           PP0 autorefresh on, START
+	 *   3-6 s   black, no kick   -> black: PP0 autorefresh works
+	 *   6-9 s   white, no kick
+	 *           PP1 autorefresh on, START
+	 *   9-12 s  black, no kick   -> black only now: it is PP1
+	 *   12-15 s white, no kick
+	 * then reboot (ABL ignores the IMEM fastboot reason: comes back in Android).
 	 */
 	con_fill_raw(0x1000000, ~0ULL);
 	con_kick();
 	con_hold_s(3);
-	con_fill_raw(0x1000000, 0);
+	wr32(0x0ae71030UL, 0x80000001U);	/* PP0 */
+	__asm__ volatile("dsb sy" ::: "memory");
 	con_kick();
+	con_fill_raw(0x1000000, 0);
 	con_hold_s(3);
 	con_fill_raw(0x1000000, ~0ULL);
-	con_kick_flush();
 	con_hold_s(3);
+	wr32(0x0ae71830UL, 0x80000001U);	/* PP1 */
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_kick();
 	con_fill_raw(0x1000000, 0);
-	con_kick_flush();
+	con_hold_s(3);
+	con_fill_raw(0x1000000, ~0ULL);
 	con_hold_s(3);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
