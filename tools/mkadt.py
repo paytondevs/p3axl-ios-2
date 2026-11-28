@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from a live FDT or the selected emulator profile. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo [--bigmem]]
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo [--lowmem]]
 
 --sargo is the Pixel 3a (non-XL): same SDM670 board, RAM map, eMMC host and
 Synaptics touch as bonito, but a 1080x2220 panel. It runs the same BONITO
@@ -41,8 +41,8 @@ BONITO_MEM_SIZE = BONITO_MEM_END - BONITO_PHYS_BASE
 # 0x7e2c0000>, contiguous across 4G; every fixed reserved-memory region ends
 # below 0xa1c11000). Use it from the bonito base up to 0x1_70000000 (3.16 GiB
 # instead of 1.16 GiB); the ~226 MiB above stay free for the shim to move the
-# payload to (shim/loader.c). Unproven until booted: unknown TZ/XPU protection
-# would show as an instant reset, then fall back to the default window.
+# payload to (shim/loader.c). Default for --sargo since 2026-11-28 (iOS
+# userland boots in it, 1 and 6 cores); --lowmem selects bonito's window.
 SARGO_BIG_MEM_END = 0x170000000
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
@@ -103,7 +103,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigmem=False):
+def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigmem=None):
     """Generate a Sweet, QEMU, highmem-Sweet, or experimental Bonito ADT.
 
     The Bonito profile uses the BONITO machine configuration. Several shared
@@ -116,6 +116,8 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigme
     bonito = bonito or sargo
     if bigmem and not sargo:
         raise ValueError('--bigmem needs --sargo')
+    if bigmem is None:
+        bigmem = sargo          # proven on the phone 2026-11-28; --lowmem = bonito's window
     phys_base, mem_size = (
         (BONITO_PHYS_BASE, SARGO_BIG_MEM_END - BONITO_PHYS_BASE) if bigmem else
         (BONITO_PHYS_BASE, BONITO_MEM_SIZE) if bonito else
@@ -162,6 +164,17 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigme
         # of the A11 that the iPhone X userland expects.
         ('unique-chip-id', struct.pack('<Q', SWEET_ECID)),
         ('chip-id', u32(0x8015)),
+        # Wi-Fi and Bluetooth addresses, as iBoot puts them here. MobileGestalt
+        # reads /chosen/mac-address-wifi0 first; without it (and without an
+        # arm-io sdio/wlan/marconi-wifi node) every WifiAddress query waits
+        # 5 s for an IONetworkController service that never appears.
+        # UniqueDeviceID needs WifiAddress, and LaunchServices' first database
+        # build asks for UniqueDeviceID once per built-in app (lsd ->
+        # InstalledContentLibrary _GenerateBuiltInAppInstallSessionID), which
+        # kept SpringBoard at the Apple logo (sargo, 2026-11-28). Synthetic,
+        # locally administered addresses, not the phone's.
+        ('mac-address-wifi0', bytes([0x02, 0x53, 0x57, 0x45, 0x54, 0x01])),
+        ('mac-address-bluetooth0', bytes([0x02, 0x53, 0x57, 0x45, 0x54, 0x02])),
         # Security status as on a dev-fused, undemoted board (tuple 0,0,1,1):
         # MobileGestalt reads these from /chosen, and mobileactivationd's
         # DeviceType then takes its native "Hactivation" branch (state
@@ -321,10 +334,10 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False, bigme
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        raise SystemExit('usage: mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo [--bigmem]]')
+        raise SystemExit('usage: mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo [--lowmem]]')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
                  bonito='--bonito' in sys.argv, sargo='--sargo' in sys.argv,
-                 bigmem='--bigmem' in sys.argv)
+                 bigmem=False if '--lowmem' in sys.argv else True if '--bigmem' in sys.argv else None)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

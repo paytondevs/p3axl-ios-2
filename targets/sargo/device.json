@@ -53,7 +53,7 @@
     "boot_image_built_with_real_donor": true,
     "fastboot_boot_tested": true,
     "partitions_flashed_or_erased_by_host": false,
-    "primary_blocker": "SpringBoard waits at the Apple logo for lsd to build the LaunchServices database (first boot; slow or stuck unknown); cpus=1 and 19.2 MHz PIO storage make everything slow; touch driver and SMP untested",
+    "primary_blocker": "SpringBoard waited at the Apple logo: each UniqueDeviceID query waited 5 s for a Wi-Fi interface during the first LaunchServices build; /chosen/mac-address-wifi0 + bluetooth0 added to the ADT, not booted yet. Storage is slow (19.2 MHz PIO)",
     "boot_image": "shim/out/sargo-shim-boot.img sha256 b353257ab3ac69619bdacb2d0508e16a70bfd1d614d07c9e0dad46c30a1fd643 (commit 09b3358)",
     "boot_path": "direct-boot shim (shim/build.sh), no UEFI; display via ABL's PP0 autorefresh, never CTL_START",
     "xnu_boots": "2026-11-27: XNU 8796 BONITO kernel boots to the md0 test init (PID 1 prints 'SWEET init: still alive'); cpus=1",
@@ -63,7 +63,8 @@
     "ios_root_builder": "tools/mkiosroot-macos.sh (root run by the user 2026-11-28: research/ios/ios16-root-20H392.img sha256 e8334e36949ea16aec9a1ed1cec346b4c35ba45aa90d2f5dbe4c21c8b6fa7485) + tools/img2simg.py (.simg expands to the same sha256); raw image could not be flashed by fastboot 37.0.1 ('Failed reading from userdata', host side)",
     "memory": "FDT <0x80000000 2G> + <0x1_00000000 0x7e2c0000>; iomem System RAM a1c11000-17e2bffff contiguous. Default XNU window 0xa6000000-0xf0000000 (proven with md0); --bigmem 0xa6000000-0x170000000 (3.16 GiB) boots iOS userland (2026-11-28)",
     "keys": "sweet_keys.c started from the eMMC root init; 2026-11-28: volume-down (PM660 PON RESIN) reaches iOS as HID usage 0xea; power not pressed yet; no volume-up (different GPIO)",
-    "touch": "Synaptics RMI4 driver (0090) built 2026-11-28, not booted",
+    "touch": "Synaptics S3706B (RMI4 F12) at I2C 0x20; driver (0090) works since 2026-11-28: PM660 GPIO12 switched on over SPMI, sensor max 1079x2219, multi-finger events reach backboardd; reaction of the iOS UI not yet seen",
+    "smp": "cpus=6 (the six Kryo Silver cores) boots via PSCI since 2026-11-28; cores 6-7 untried",
     "local_kernel_build": "tools/xnu-relink.sh (relink against CI run 46113168717 objects); booted on hardware 2026-11-28"
   },
   "live_device_tree": {
