@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index b6c1a41..f4e3446 100644
+index b6c1a41..6bad056 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
 @@ -51,6 +51,17 @@ static const struct {
@@ -28,7 +28,93 @@ index b6c1a41..f4e3446 100644
  };
  
  #define DWC3_PA                 0x0a600000
-@@ -97,6 +109,13 @@ sweet_usb_probe(void)
+@@ -73,6 +85,85 @@ usb_rd(vm_offset_t base, uint32_t off)
+ 	return v;
+ }
+ 
++static void
++usb_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++/*
++ * QUSB2 PHY v2 (Linux phy-msm-qusb-v2.c). Its registers are 8 bits wide; a
++ * 32-bit read returns the byte four times.
++ *
++ * sargo 2026-11-28: ABL leaves the GDSC, all clocks and the DWC3 on but the
++ * PHY in power-down (PWR_CTRL1 0x23 = POWR_DOWN set, PLL_COMMON_STATUS_ONE
++ * 0x64 = core not ready, tune registers still programmed). Without the
++ * PHY's UTMI clock the DWC3 endpoint commands never complete ("ep0 cmd 0x1
++ * timeout"). Clear POWR_DOWN, which is the last step of qusb_phy_init();
++ * if the PLL still does not report ready, write the board's whole init
++ * sequence (DT qcom,qusb-phy-init-seq), keeping the tune value found.
++ * Nothing is written when the PHY is already running (sweet).
++ */
++#define QUSB2_PLL_STATUS        0x1a0   /* PLL_COMMON_STATUS_ONE */
++#define   CORE_READY_STATUS     (1u << 0)
++#define QUSB2_PWR_CTRL1         0x210
++#define   PWR_CTRL1_POWR_DOWN   (1u << 0)
++#define QUSB2_PORT_TUNE1        0x240
++
++static bool
++usb_phy_wait_ready(vm_offset_t phy, int *us)
++{
++	int i;
++	for (i = 0; i < 100 && !(usb_rd(phy, QUSB2_PLL_STATUS) & CORE_READY_STATUS); i++) {
++		delay(100);
++	}
++	*us = i * 100;
++	return (usb_rd(phy, QUSB2_PLL_STATUS) & CORE_READY_STATUS) != 0;
++}
++
++static void
++usb_phy_power_up(vm_offset_t phy)
++{
++	uint32_t pwr = usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff;
++	uint32_t pll = usb_rd(phy, QUSB2_PLL_STATUS) & 0xff;
++	uint32_t tune = usb_rd(phy, QUSB2_PORT_TUNE1) & 0xff;
++	int us = 0;
++
++	if (!(pwr & PWR_CTRL1_POWR_DOWN) && (pll & CORE_READY_STATUS)) {
++		return;
++	}
++	usb_wr(phy, QUSB2_PWR_CTRL1, pwr & ~PWR_CTRL1_POWR_DOWN);
++	bool ready = usb_phy_wait_ready(phy, &us);
++	printf("SWEET USB: QUSB2 was powered down (PWR_CTRL1 0x%02x PLL 0x%02x); POWR_DOWN cleared: PWR_CTRL1 0x%02x PLL 0x%02x %s after %d us\n",
++	    pwr, pll, usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, usb_rd(phy, QUSB2_PLL_STATUS) & 0xff,
++	    ready ? "READY" : "NOT ready", us);
++#if defined(ARM64_BOARD_CONFIG_BONITO)
++	if (!ready) {
++		/* sargo/bonito FDT qusb@88e2000 qcom,qusb-phy-init-seq: <value offset> */
++		static const uint16_t seq[][2] = {
++			{ 0x23, 0x210 }, { 0x03, 0x004 }, { 0x7c, 0x18c }, { 0x80, 0x02c },
++			{ 0x0a, 0x184 }, { 0x19, 0x0b4 }, { 0x40, 0x194 }, { 0x20, 0x198 },
++			{ 0x21, 0x214 }, { 0x08, 0x220 }, { 0x58, 0x224 }, { 0x67, 0x240 },
++			{ 0x29, 0x244 }, { 0xca, 0x248 }, { 0x04, 0x24c }, { 0x03, 0x250 },
++			{ 0x00, 0x23c },
++		};
++		for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++			usb_wr(phy, seq[i][1], seq[i][0]);
++		}
++		if (tune != 0) {
++			usb_wr(phy, QUSB2_PORT_TUNE1, tune);    /* the efuse-trimmed value */
++		}
++		usb_wr(phy, QUSB2_PWR_CTRL1, 0x22);             /* last entry: power up */
++		ready = usb_phy_wait_ready(phy, &us);
++		printf("SWEET USB: QUSB2 init sequence written: PWR_CTRL1 0x%02x PLL 0x%02x TUNE1 0x%02x %s after %d us\n",
++		    usb_rd(phy, QUSB2_PWR_CTRL1) & 0xff, usb_rd(phy, QUSB2_PLL_STATUS) & 0xff,
++		    usb_rd(phy, QUSB2_PORT_TUNE1) & 0xff, ready ? "READY" : "NOT ready", us);
++	}
++#endif
++}
++
+ void
+ sweet_usb_probe(void)
+ {
+@@ -97,6 +188,13 @@ sweet_usb_probe(void)
  		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
  		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
  	}
@@ -42,7 +128,43 @@ index b6c1a41..f4e3446 100644
  	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
  	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
  	if (!clocks_on) {
-@@ -489,6 +508,9 @@ ud_setup(void)
+@@ -116,22 +214,23 @@ sweet_usb_probe(void)
+ 	printf("SWEET USB: DWC3 GEVNTADR 0x%08x%08x GEVNTSIZ 0x%08x GEVNTCOUNT 0x%08x GHWPARAMS0 0x%08x\n",
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
+-	if (enabled >= 2) {
+-		sweet_usb_gadget_start(dwc);
+-	}
++	/* The PHY before the controller: the DWC3 needs its clock. */
++	vm_offset_t phy = 0;
+ 	if (cbcr[5] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+-		return;
++	} else if ((phy = ml_io_map(QUSB2_PA, QUSB2_SIZE)) != 0) {
++		/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
++		 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
++		 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
++		printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
++		    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
++		if (enabled >= 2) {
++			usb_phy_power_up(phy);
++		}
+ 	}
+-	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
+-	if (phy == 0) {
+-		return;
++	if (enabled >= 2) {
++		sweet_usb_gadget_start(dwc);
+ 	}
+-	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
+-	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
+-	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
+-	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
+-	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
+ }
+ 
+ /*
+@@ -489,6 +588,9 @@ ud_setup(void)
  
  /* ---- network interface (ue0) ---- */
  
@@ -52,7 +174,7 @@ index b6c1a41..f4e3446 100644
  static void
  ud_rx_arm(void)
  {
-@@ -502,6 +524,15 @@ ud_rx_done(void)
+@@ -502,6 +604,15 @@ ud_rx_done(void)
  	ud_sync(UD_TRB_RX, 16);
  	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
  	ud_sync(UD_RX, UD_FRAME_MAX);
@@ -68,7 +190,7 @@ index b6c1a41..f4e3446 100644
  	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
  		/*
  		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
-@@ -801,40 +832,71 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -801,40 +912,71 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
  }
  
  /*
@@ -148,7 +270,7 @@ index b6c1a41..f4e3446 100644
  			struct iovec iov = { .iov_base = chunk, .iov_len = n };
  			struct msghdr msg = {
  				.msg_name = &to, .msg_namelen = sizeof(to),
-@@ -842,8 +904,11 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -842,8 +984,11 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
  			};
  			size_t sent = 0;
  			if (sock_send(so, &msg, 0, &sent) != 0) {

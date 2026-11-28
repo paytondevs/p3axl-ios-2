@@ -1,0 +1,118 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index a2b2610..0631021 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -712,8 +712,11 @@ register_serial_functions(struct pe_serial_functions *fns)
+  *                              after drawing (DSI command-mode panels that
+  *                              need an SDE CTL_START per frame; leave it out
+  *                              where the display engine refreshes by itself)
+- * Lines wrap back to the top instead of scrolling; the line after the cursor
+- * is kept blank so the newest output is easy to find.
++ * The screen always reads top to bottom, oldest to newest. A copy of the
++ * text is kept; when the last row is full the text moves up by half a
++ * screen and is redrawn from that copy (no reads from the write-combined
++ * framebuffer, and one full redraw per half screen of output instead of
++ * a 9 MB move per line).
+  */
+ 
+ extern unsigned char iso_font[256 * 16];
+@@ -725,6 +728,9 @@ extern unsigned char iso_font[256 * 16];
+ static volatile uint8_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
++#define FBCON_MAX_ROWS  96
++#define FBCON_MAX_COLS  96
++static uint8_t fbcon_text[FBCON_MAX_ROWS][FBCON_MAX_COLS];      /* 0 = blank */
+ /* Shared with AppleCLCD (iokit/Kernel/arm/SweetFramebuffer.cpp). */
+ uint32_t fbcon_bypp = 4;
+ volatile uint32_t *fbcon_kickoff;
+@@ -761,13 +767,51 @@ fbcon_clear_row(uint32_t row)
+ 	}
+ }
+ 
++static void
++fbcon_draw_cell(uint32_t col, uint32_t row, uint8_t c)
++{
++	const unsigned char *glyph = iso_font + c * 16;
++	uint32_t x0 = col * 8 * FBCON_SCALE, y0 = row * 16 * FBCON_SCALE;
++	for (uint32_t gy = 0; gy < 16; gy++) {
++		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
++			uint32_t y = y0 + gy * FBCON_SCALE + sy;
++			for (uint32_t gx = 0; gx < 8; gx++) {
++				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
++				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
++					fbcon_px(x0 + gx * FBCON_SCALE + sx, y, px);
++				}
++			}
++		}
++	}
++}
++
+ static void
+ fbcon_newline(void)
+ {
+ 	fbcon_col = 0;
+-	fbcon_row = (fbcon_row + 1) % fbcon_rows;
+-	fbcon_clear_row(fbcon_row);
+-	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
++	if (fbcon_row + 1 < fbcon_rows) {
++		fbcon_row++;
++		/* Blank already unless something else (AppleCLCD) drew on the panel. */
++		fbcon_clear_row(fbcon_row);
++	} else {
++		/* Last row used: keep the newest half, redraw, continue below it. */
++		uint32_t keep = fbcon_rows - fbcon_rows / 2;
++		uint32_t jump = fbcon_rows - keep;
++		for (uint32_t r = 0; r < fbcon_rows; r++) {
++			for (uint32_t c = 0; c < fbcon_cols; c++) {
++				fbcon_text[r][c] = (r < keep) ? fbcon_text[r + jump][c] : 0;
++			}
++		}
++		for (uint32_t r = 0; r < fbcon_rows; r++) {
++			fbcon_clear_row(r);
++			for (uint32_t c = 0; c < fbcon_cols; c++) {
++				if (fbcon_text[r][c] != 0 && fbcon_text[r][c] != ' ') {
++					fbcon_draw_cell(c, r, fbcon_text[r][c]);
++				}
++			}
++		}
++		fbcon_row = keep;
++	}
+ 	fbcon_kick();
+ }
+ 
+@@ -776,6 +820,12 @@ fbcon_init(void)
+ {
+ 	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
+ 	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
++	if (fbcon_cols > FBCON_MAX_COLS) {
++		fbcon_cols = FBCON_MAX_COLS;
++	}
++	if (fbcon_rows > FBCON_MAX_ROWS) {
++		fbcon_rows = FBCON_MAX_ROWS;
++	}
+ 	fbcon_col = fbcon_row = 0;
+ 	for (uint32_t r = 0; r < fbcon_rows; r++) {
+ 		fbcon_clear_row(r);
+@@ -803,19 +853,8 @@ fbcon_transmit_data(uint8_t c)
+ 	if (fbcon_col >= fbcon_cols) {
+ 		fbcon_newline();
+ 	}
+-	const unsigned char *glyph = iso_font + c * 16;
+-	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
+-	for (uint32_t gy = 0; gy < 16; gy++) {
+-		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+-			uint32_t y = y0 + gy * FBCON_SCALE + sy;
+-			for (uint32_t gx = 0; gx < 8; gx++) {
+-				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
+-				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
+-					fbcon_px(x0 + gx * FBCON_SCALE + sx, y, px);
+-				}
+-			}
+-		}
+-	}
++	fbcon_text[fbcon_row][fbcon_col] = c;
++	fbcon_draw_cell(fbcon_col, fbcon_row, c);
+ 	fbcon_col++;
+ 	if (fbcon_col == fbcon_cols) {
+ 		fbcon_kick();
