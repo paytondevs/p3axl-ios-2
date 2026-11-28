@@ -3,7 +3,12 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from a live FDT or the selected emulator profile. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito]
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo]
+
+--sargo is the Pixel 3a (non-XL): same SDM670 board, RAM map, eMMC host and
+Synaptics touch as bonito, but a 1080x2220 panel. It runs the same BONITO
+kernel, so the root compatible keeps 'google,bonito' (the platform expert's
+IONameMatch) and adds 'google,sargo' in front of it.
 """
 import hashlib, os, struct, sys
 
@@ -44,6 +49,9 @@ FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
 # current 4320-byte value is a shim-side candidate and must be checked on-device.
 BONITO_FB_SIZE = 0x2400000
 BONITO_FB_W, BONITO_FB_H, BONITO_FB_STRIDE = 1080, 2160, 1080 * 4
+# Pixel 3a (sargo): `wm size` 1080x2220, synaptics_dsx Y axis 0..2219. Same
+# 0x9c000000 splash base and stride assumption as bonito (unverified there too).
+SARGO_FB_H = 2220
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
@@ -87,15 +95,17 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, bonito=False):
+def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False):
     """Generate a Sweet, QEMU, highmem-Sweet, or experimental Bonito ADT.
 
     The Bonito profile uses the BONITO machine configuration. Several shared
     early bring-up implementations still carry SWEET names, but the device-tree
     root and CPU match IDs identify Bonito directly.
     """
-    if sum((qemu, highmem, bonito)) > 1:
-        raise ValueError('--qemu, --highmem, and --bonito are mutually exclusive')
+    if sum((qemu, highmem, bonito, sargo)) > 1:
+        raise ValueError('--qemu, --highmem, --bonito and --sargo are mutually exclusive')
+    # sargo is the bonito board with a taller panel; reuse every bonito branch.
+    bonito = bonito or sargo
     phys_base, mem_size = (
         (BONITO_PHYS_BASE, BONITO_MEM_SIZE) if bonito else
         (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else
@@ -103,7 +113,7 @@ def build(seed=None, qemu=False, highmem=False, bonito=False):
     )
     fb_size = BONITO_FB_SIZE if bonito else FB_SIZE
     fb_w = BONITO_FB_W if bonito else FB_W
-    fb_h = BONITO_FB_H if bonito else FB_H
+    fb_h = SARGO_FB_H if sargo else BONITO_FB_H if bonito else FB_H
     fb_stride = BONITO_FB_STRIDE if bonito else FB_STRIDE
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
@@ -120,8 +130,8 @@ def build(seed=None, qemu=False, highmem=False, bonito=False):
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
-        ('firmware-version', cstr('bonito-shim' if bonito else 'sweet-shim')),
-        ('system-firmware-version', cstr('bonito-shim' if bonito else 'sweet-shim')),
+        ('firmware-version', cstr('sargo-shim' if sargo else 'bonito-shim' if bonito else 'sweet-shim')),
+        ('system-firmware-version', cstr('sargo-shim' if sargo else 'bonito-shim' if bonito else 'sweet-shim')),
         # iBoot's SHA-384 of the boot manifest; /sbin/mount -P 1 exits unless
         # it exists (bind mounts /private/preboot/<hex>/usr/standalone/firmware,
         # tolerating a missing directory). Fixed stand-in value.
@@ -219,7 +229,7 @@ def build(seed=None, qemu=False, highmem=False, bonito=False):
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(1080 if bonito else 1125)),
-            ('canvas-height', u32(2160 if bonito else 2436)),
+            ('canvas-height', u32(fb_h if bonito else 2436)),
         ])])
 
     fbcon_props = [
@@ -266,7 +276,7 @@ def build(seed=None, qemu=False, highmem=False, bonito=False):
     # the actual hardware platform to XNU and IOKit.
     compatible = cstr('D22AP') + cstr('iPhone10,3')
     if bonito:
-        compatible += cstr('qcom,sdm670') + cstr('google,bonito')
+        compatible += cstr('qcom,sdm670') + (cstr('google,sargo') if sargo else b'') + cstr('google,bonito')
     else:
         compatible += cstr('xiaomi,sweet') + cstr('qcom,sm7150')
     compatible += cstr('AppleARM')
@@ -285,9 +295,9 @@ def build(seed=None, qemu=False, highmem=False, bonito=False):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        raise SystemExit('usage: mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito]')
+        raise SystemExit('usage: mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--bonito | --sargo]')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 bonito='--bonito' in sys.argv)
+                 bonito='--bonito' in sys.argv, sargo='--sargo' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

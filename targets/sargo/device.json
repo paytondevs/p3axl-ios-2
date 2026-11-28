@@ -1,0 +1,56 @@
+{
+  "target": "sargo",
+  "marketing_name": "Google Pixel 3a",
+  "manufacturer": "Google",
+  "observed_at": "2026-11-27",
+  "relation_to_bonito": "Same SDM670 'b4s4' board family as the Pixel 3a XL (shared ABL b4s4-*, kernel and base DTB; dtbo index differs). Runs the BONITO XNU kernel unchanged; only the ADT (panel height) and the boot-image donor differ.",
+  "device_observations": {
+    "source": "read-only adb getprop / wm size / getevent -i on Android, unprivileged shell",
+    "adb_product": "sargo",
+    "model": "Pixel 3a",
+    "sku": "G020G",
+    "revision": "MP1.0",
+    "soc": "Qualcomm SDM670 / Snapdragon 670 (ro.boot.hardware=sargo)",
+    "bootloader_version": "b4s4-0.4-8048689",
+    "android_release": "12",
+    "android_build": "SP2A.220505.008",
+    "android_security_patch": "2022-05-05",
+    "bootloader_state": "locked (ro.boot.flash.locked=1, verifiedbootstate green)",
+    "oem_unlock_allowed": true,
+    "active_slot": "_a",
+    "dtb_index": 0,
+    "dtbo_index": 9,
+    "storage_device": "/dev/block/mmcblk0 (sdhci@7c4000, same as bonito)",
+    "display_physical_size": "1080x2220",
+    "display_density": 440,
+    "touch_input_device": "synaptics_dsx",
+    "touch_raw_axes": {
+      "x": [0, 1079],
+      "y": [0, 2219]
+    },
+    "button_input_devices": ["gpio-keys", "qpnp_pon"],
+    "android_memtotal_kib": 3678616,
+    "data_used_gib_approx": 7.2
+  },
+  "assumed_same_as_bonito_unverified": [
+    "physical RAM banks, reserved holes and the 0xa6000000-0xf0000000 XNU window (MemTotal is identical)",
+    "continuous splash at 0x9c000000 and its pixel format/stride",
+    "SDE_CTL0_START kickoff register 0x0ae0201c",
+    "GICv3, timer, PSCI and CPU topology (same SoC)",
+    "Synaptics DSX on GENI I2C 0xa84000 @0x20"
+  ],
+  "differences_from_bonito": {
+    "panel": "1080x2220 (bonito 1080x2160); panel model not yet read from the live FDT (needs a root recovery shell)",
+    "touch_y_max": 2219,
+    "dtbo_index": 9
+  },
+  "port_status": {
+    "adt_profile": "tools/mkadt.py --sargo",
+    "boot_image_packer": "uefi/pack-sargo.sh DONOR_BOOT.img (reuses prebuilt Mu-Silicium shim/FD and loader.efi)",
+    "xnu_kernel": "BONITO kernel from paytondevs/p3axl-ios-2 CI run 46100073940 (commit e251cac9), sha256 48ccd5cd05196194cf9f379c4e29373d13559393d16207efc8a2c6a55dae3f72",
+    "boot_image_built_with_real_donor": false,
+    "fastboot_boot_tested": false,
+    "partitions_flashed_or_erased_by_host": false,
+    "primary_blocker": "bootloader is locked; fastboot boot needs `fastboot flashing unlock`, which wipes userdata"
+  }
+}
