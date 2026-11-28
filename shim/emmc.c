@@ -33,6 +33,7 @@
 #define RCG_N           0x34
 #define RCG_D           0x38
 #define RCG_SRC_XO      0u
+#define RCG_SRC_GPLL0   1u              /* GPLL0_OUT_MAIN, 600 MHz (gcc_parent_map_7) */
 
 /* SD Host Controller registers */
 #define BLOCK_SIZE      0x04
@@ -56,6 +57,9 @@
 #define PWRCTL_MASK     0x244
 #define PWRCTL_CLEAR    0x248
 #define PWRCTL_CTL      0x24c
+#define DLL_CONFIG      0x200
+#define DLL_RST         (1u << 30)
+#define DLL_PDN         (1u << 29)
 #define VENDOR_SPEC     0x20c
 #define VENDOR_SPEC3    0x250
 #define VENDOR_SPEC_POR 0xa1cu
@@ -300,7 +304,51 @@ static int find_userdata(void)
 	return -5;
 }
 
-const char *emmc_bringup(void)
+/*
+ * High-speed timing: 19.2 MHz legacy is the slowest mode the card has
+ * (19 MB/s at best). SWITCH EXT_CSD[185] HS_TIMING = 1 allows 52 MHz with
+ * no tuning; the host then gets its high-speed bit, the DLL held in reset
+ * and powered down (not used below 100 MHz, as Linux sdhci-msm does) and
+ * 50 MHz = GPLL0 600 MHz / 12. Proven by reading the GPT and 4 MiB of
+ * userdata again at speed (the host checks every block's CRC); on any
+ * error the host goes back to 19.2 MHz, where a card in high-speed timing
+ * works too. HS_TIMING is volatile (gone at the next CMD0 / power cycle).
+ * Returns nonzero only if the card can no longer be read at all.
+ */
+static int emmc_try_hs(void)
+{
+	uint32_t resp[4];
+
+	emmc.dll = r32(DLL_CONFIG);
+	if (cmd(6, 0x03b90100u, RSP_R1B, resp)) {       /* SWITCH: EXT_CSD[185] HS_TIMING = 1 */
+		emmc.hs = -1;
+		return find_userdata();
+	}
+	w32(DLL_CONFIG, r32(DLL_CONFIG) | DLL_RST);
+	w32(DLL_CONFIG, r32(DLL_CONFIG) | DLL_PDN);
+	w8(HOST_CONTROL, r8(HOST_CONTROL) | 0x04);      /* high speed enable */
+	int ok = set_card_clock(RCG_SRC_GPLL0, 12, 0, 0) == 0;
+	udelay(2000);
+	ok = ok && cmd(13, RCA << 16, RSP_R1, resp) == 0 && !(resp[0] & (1u << 7));
+	if (ok)
+		emmc.status = resp[0];
+	ok = ok && find_userdata() == 0;
+	for (uint32_t i = 0; ok && i < 256; i++)        /* 4 MiB, 32 sectors at a time */
+		ok = emmc_read((uint32_t)emmc.userdata_lba + i * 32, 32, secbuf) == 0;
+	if (ok) {
+		emmc.hs = 1;
+		return 0;
+	}
+	reset_lines();
+	w8(HOST_CONTROL, r8(HOST_CONTROL) & ~0x04);
+	w32(DLL_CONFIG, emmc.dll);
+	set_card_clock(RCG_SRC_XO, 1, 0, 0);
+	udelay(2000);
+	emmc.hs = -2;
+	return find_userdata();
+}
+
+const char *emmc_bringup(int hs)
 {
 	uint32_t resp[4];
 	int rc;
@@ -378,6 +426,8 @@ const char *emmc_bringup(void)
 	emmc.gpt_rc = rc;
 	if (rc)
 		return "emmc: GPT read failed";
+	if (hs && emmc_try_hs())
+		return "emmc: card lost after the high-speed attempt";
 	emmc.ready = 1;
 	return 0;
 }
@@ -391,6 +441,7 @@ void emmc_report(void)
 	con_hex2("EMMC", "status=", emmc.status, "gpt=", (uint32_t)emmc.gpt_rc);
 	if (emmc.ready) {
 		con_hex2("USERDATA", "lba=", (uint32_t)emmc.userdata_lba, "sect=", (uint32_t)emmc.userdata_sectors);
+		con_hex2("EMMC hs", "mode=", (uint32_t)emmc.hs, "dll was=", emmc.dll);
 		con_hex2("EMMC now", "hc=", r32(HOST_CONTROL), "clk=", r32(CLOCK_CONTROL));
 	} else {
 		con_hex2("EMMC err", "cmd=", emmc.last_cmd, "int=", emmc.err_status);

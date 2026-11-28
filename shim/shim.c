@@ -393,8 +393,9 @@ void shim_main(uint64_t dtb)
 	/*
 	 * Display rule (console.c): never CTL_START, rely on PP0 autorefresh.
 	 * 1. Read the layout, make sure autorefresh is on, draw the status screen.
-	 * 2. LIVE counter: six updates, 0.5 s apart, with no kick. Seeing it count
-	 *    on the panel proves live refresh. The same result is also measured
+	 * 2. LIVE counter: two updates with no kick (it used to be six, half a
+	 *    second apart, while the display path was being proven). Live
+	 *    refresh is measured
 	 *    (autorefresh-done status returns, DSI FIFOs error free) and kept in
 	 *    the RAM record for the next boot's PREV line.
 	 * 3. Only if that measurement fails: one CTL_START so this screen is at
@@ -420,15 +421,15 @@ void shim_main(uint64_t dtb)
 	int live_row = 0;
 	uint32_t intr = 0, fifo = 0;
 	int live = 0;
-	for (int t = 1; t <= 6; t++) {
+	for (int t = 1; t <= 2; t++) {
 		if (t == 1)
 			live_row = con_get_row();
 		con_set_row(live_row);
-		con_hex2("LIVE", "count=", t, "of=", 6);
-		if (t == 3)
+		con_hex2("LIVE", "count=", t, "of=", 2);
+		if (t == 2)
 			live = con_live_check(&intr, &fifo);
 		else
-			con_delay_ms(500);
+			con_delay_ms(100);
 	}
 	rec[0] = SHIM_REC_MAGIC;
 	rec[1] = live;

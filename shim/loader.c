@@ -214,7 +214,8 @@ const char *loader_boot(uintptr_t dtb)
 	 * reads, so power the host up and identify the card here first.
 	 */
 	if (has_word(p->cmdline, "rd=emmcroot0")) {
-		const char *bad = emmc_bringup();
+		/* emmchs=0 on the XNU command line keeps the card at 19.2 MHz. */
+		const char *bad = emmc_bringup(!has_word(p->cmdline, "emmchs=0"));
 		emmc_report();
 		shim_stage(bad ? 10 : 11);
 		if (bad)
@@ -279,15 +280,19 @@ const char *loader_boot(uintptr_t dtb)
 
 	uintptr_t entry_pa = p->entry_va + pa_of_va_base;
 	con_hex("JUMP", entry_pa);
-	/* Time to photograph this screen before xnu's fbcon takes it over. */
-	con_str("XNU", "jumping in 10 s");
+	/*
+	 * A moment to see this screen before xnu's fbcon takes it over; the
+	 * word "shimhold" on the XNU command line keeps it for 10 s (photo).
+	 */
+	unsigned hold = has_word(p->cmdline, "shimhold") ? 10 : 2;
+	con_str("XNU", hold == 10 ? "jumping in 10 s" : "jumping in 2 s");
 	{
 		uint64_t f, t0, t;
 		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
 		__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t0));
 		do
 			__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
-		while (t - t0 < (f ? f : 19200000) * 10);
+		while (t - t0 < (f ? f : 19200000) * hold);
 	}
 	con_str("XNU", "jumping now (fbcon clears screen)");
 	shim_stage(5);

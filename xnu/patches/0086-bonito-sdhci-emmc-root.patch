@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..f0937fc
+index 0000000..3179ba9
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,973 @@
+@@ -0,0 +1,1035 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -59,6 +59,7 @@ index 0000000..f0937fc
 +#include <miscfs/devfs/devfs.h>
 +#include <kern/locks.h>
 +#include <kern/clock.h>
++#include <kern/thread.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
 +#include <libkern/libkern.h>
@@ -177,6 +178,17 @@ index 0000000..f0937fc
 +} es;
 +
 +static char es_diag[320];
++
++/*
++ * I/O accounting for the console log (the card is polled with the CPU, so
++ * time spent here is time the system is not doing anything else with that
++ * core, and everything that needs the disk queues on one mutex).
++ */
++static struct {
++	uint64_t cmds[2], sectors[2], abs[2];   /* [0] reads, [1] writes: commands, sectors, time inside */
++	uint64_t lock_abs;                      /* time callers waited for the mutex */
++	uint64_t max_abs;                       /* longest single command */
++} io;
 +
 +static LCK_GRP_DECLARE(bonito_sdhci_grp, "bonito_sdhci");
 +static LCK_MTX_DECLARE(bonito_sdhci_lock, &bonito_sdhci_grp);
@@ -640,12 +652,23 @@ index 0000000..f0937fc
 +		error = EIO;
 +		goto done;
 +	}
++	uint64_t t0 = mach_absolute_time();
 +	lck_mtx_lock(&bonito_sdhci_lock);
++	uint64_t t1 = mach_absolute_time();
++	io.lock_abs += t1 - t0;
 +	for (uint32_t done = 0; done < count;) {
 +		uint32_t nblk = MIN((count - done) / EMMC_SECTOR, MAX_BLOCKS_PER_CMD);
 +		uint64_t lba = es.first_lba + (off + done) / EMMC_SECTOR;
 +		error = rd ? sdhci_read(lba, nblk, (uint8_t *)vaddr + done)
 +		    : sdhci_write(lba, nblk, (const uint8_t *)vaddr + done);
++		uint64_t t2 = mach_absolute_time();
++		io.cmds[!rd]++;
++		io.sectors[!rd] += nblk;
++		io.abs[!rd] += t2 - t1;
++		if (t2 - t1 > io.max_abs) {
++			io.max_abs = t2 - t1;
++		}
++		t1 = t2;
 +		if (error) {
 +			break;
 +		}
@@ -771,6 +794,39 @@ index 0000000..f0937fc
 +	.d_reserved_2 = eno_putc,
 +	.d_type       = D_DISK,
 +};
++
++/* Every 10 s with disk activity: one line of what it cost (boot-arg emmcstats=0: off). */
++static void
++bonito_sdhci_stats_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	uint64_t cmds[2] = {0, 0}, sectors[2] = {0, 0}, abs[2] = {0, 0}, lock_abs = 0;
++
++	for (;;) {
++		(void)tsleep(&chan, PZERO, "emmcst", 10 * hz);
++		lck_mtx_lock(&bonito_sdhci_lock);
++		uint64_t c[2] = { io.cmds[0], io.cmds[1] }, sct[2] = { io.sectors[0], io.sectors[1] };
++		uint64_t a[2] = { io.abs[0], io.abs[1] }, l = io.lock_abs, mx = io.max_abs;
++		io.max_abs = 0;
++		lck_mtx_unlock(&bonito_sdhci_lock);
++		if (c[0] == cmds[0] && c[1] == cmds[1]) {
++			continue;
++		}
++		uint64_t rns, wns, lns, mns;
++		absolutetime_to_nanoseconds(a[0] - abs[0], &rns);
++		absolutetime_to_nanoseconds(a[1] - abs[1], &wns);
++		absolutetime_to_nanoseconds(l - lock_abs, &lns);
++		absolutetime_to_nanoseconds(mx, &mns);
++		printf("BONITO SDHCI: 10 s: read %llu cmds %llu KiB %llu ms, write %llu cmds %llu KiB %llu ms, lock wait %llu ms, longest cmd %llu ms; total %llu/%llu MiB\n",
++		    c[0] - cmds[0], (sct[0] - sectors[0]) / 2, rns / 1000000,
++		    c[1] - cmds[1], (sct[1] - sectors[1]) / 2, wns / 1000000,
++		    lns / 1000000, mns / 1000000, sct[0] / 2048, sct[1] / 2048);
++		cmds[0] = c[0]; cmds[1] = c[1];
++		sectors[0] = sct[0]; sectors[1] = sct[1];
++		abs[0] = a[0]; abs[1] = a[1];
++		lock_abs = l;
++	}
++}
 +
 +/*
 + * CPU speed. Nothing in this kernel manages CPU frequency, so the cores stay
@@ -955,6 +1011,12 @@ index 0000000..f0937fc
 +	 * SDM670, clock offsets in sweet_usb.c).
 +	 */
 +	sweet_sample_start();
++	uint32_t stats = 1;
++	thread_t stats_thread;
++	PE_parse_boot_argn("emmcstats", &stats, sizeof(stats));
++	if (stats && kernel_thread_start(bonito_sdhci_stats_thread, NULL, &stats_thread) == KERN_SUCCESS) {
++		thread_deallocate(stats_thread);
++	}
 +	bonito_cpu_speed();
 +	sweet_usb_probe();
 +	/*

@@ -64,7 +64,7 @@
     "memory": "FDT <0x80000000 2G> + <0x1_00000000 0x7e2c0000>; iomem System RAM a1c11000-17e2bffff contiguous. Default XNU window 0xa6000000-0xf0000000 (proven with md0); --bigmem 0xa6000000-0x170000000 (3.16 GiB) boots iOS userland (2026-11-28)",
     "keys": "sweet_keys.c started from the eMMC root init; 2026-11-28: volume-down (PM660 PON RESIN) reaches iOS as HID usage 0xea; power not pressed yet; no volume-up (different GPIO)",
     "touch": "Synaptics S3706B (RMI4 F12) at I2C 0x20; driver (0090) works since 2026-11-28: PM660 GPIO12 switched on over SPMI, sensor max 1079x2219, multi-finger events reach backboardd; reaction of the iOS UI not yet seen",
-    "smp": "cpus=6 (the six Kryo Silver cores) boots via PSCI since 2026-11-28; cores 6-7 untried",
+    "smp": "cpus=8 boots via PSCI since 2026-11-28 (six Kryo Silver + two Kryo Gold). OSM as ABL leaves it: little cores already at 1708 MHz (max), big cores at 300 MHz, L3 at 940 MHz; bonito_cpu_speed() raises big to 1996 MHz and L3 to 1382 MHz",
     "local_kernel_build": "tools/xnu-relink.sh (relink against CI run 46113168717 objects); booted on hardware 2026-11-28"
   },
   "live_device_tree": {
