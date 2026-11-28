@@ -15,6 +15,8 @@ DT_TABLE_MAGIC = 0xD7B7AB1E
 SENSITIVE_PROPERTIES = {
     "serial", "serial-number", "serialnumber", "device-serial",
     "qcom,serial-num", "qcom,serial-number", "imei", "cid", "mmc-cid",
+    # Pixel ABL board block /chosen/cdt/cdb2: device serial, PCB serial, radio MACs
+    "dsn", "psn", "bt-addr", "wlan-mac1", "wlan-mac2",  # names are matched with _ -> -
 }
 SENSITIVE_CMDLINE_KEYS = {
     "androidboot.serialno", "androidboot.cid", "androidboot.vbmeta.digest",

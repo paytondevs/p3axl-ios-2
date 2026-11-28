@@ -25,6 +25,9 @@
 #   SARGO_LOADER=FILE       loader.efi to put in the XNUP container
 #   SARGO_SHIM_CODE=FILE    raw code placed right after the 64-byte ARM64
 #                           header instead of BootShim + FD + XNUP
+#   SARGO_SHIM_IMAGE=FILE   a complete ARM64 Image (shim/build.sh: the
+#                           restored direct-boot shim) used as the kernel;
+#                           the SWEETXNU payload becomes the boot ramdisk
 # Works on macOS and Linux. Needs python3, lz4, git (first run only) and,
 # when RAMDISK is not given, clang that can target arm64-apple-ios.
 set -euo pipefail
@@ -40,6 +43,7 @@ PREBUILT="$ROOT/uefi/out/Image"
 FD="$ROOT/uefi/out/SILICIUM_UEFI.fd"
 LOADER=${SARGO_LOADER:-$ROOT/uefi/out/loader.efi}
 SHIM_CODE=${SARGO_SHIM_CODE:-}
+SHIM_IMAGE=${SARGO_SHIM_IMAGE:-}
 OUT_NAME=${SARGO_OUT:-sargo-boot.img}
 # Expanded kernel length and pre-footer payload length of the accepted bonito
 # profile (TWRP-matched; docs/bonito/NOTES.md).
@@ -99,16 +103,20 @@ python3 "$ROOT/tools/mkpayload.py" "$KERNEL" "$OUT/sargo.adt" "$WORK/sweetxnu.bi
 python3 "$ROOT/xnuloader/mkxnup.py" "$WORK/xnup.bin" "loader.efi=$LOADER" "sweetxnu=$WORK/sweetxnu.bin"
 
 # 3. ARM64 Image = BootShim + UEFI FD + XNUP, padded to the accepted length.
-python3 - "$PREBUILT" "$FD" "$WORK/xnup.bin" "$WORK/Image" "$IMAGE_LEN" "$SHIM_CODE" <<'EOF'
+python3 - "$PREBUILT" "$FD" "$WORK/xnup.bin" "$WORK/Image" "$IMAGE_LEN" "$SHIM_CODE" "$SHIM_IMAGE" <<'EOF'
 import sys
-prebuilt, fd, xnup, out, length, shim_code = sys.argv[1:7]
+prebuilt, fd, xnup, out, length, shim_code, shim_image = sys.argv[1:8]
 img, fd, xnup, length = open(prebuilt, 'rb').read(), open(fd, 'rb').read(), open(xnup, 'rb').read(), int(length)
 shim = img[:0xb0]
 assert shim[0x38:0x3c] == b'ARMd', 'prebuilt Image has no ARM64 header'
 # BootShim's code1 (offset 4) is `b 0x40`, so code at 0x40 runs first.
 assert shim[4:8] == bytes.fromhex('0f000014'), 'unexpected BootShim code1'
 assert img[0xb0:0xb0 + len(fd)] == fd, 'uefi/out/Image does not embed uefi/out/SILICIUM_UEFI.fd at 0xb0'
-if shim_code:
+if shim_image:
+    blob = open(shim_image, 'rb').read()
+    assert blob[0x38:0x3c] == b'ARMd' and blob[8:0x20] == shim[8:0x20], 'shim Image header differs from the accepted profile'
+    print(f'Image: {len(blob)}-byte direct-boot shim (no UEFI), payload in the ramdisk')
+elif shim_code:
     blob = shim[:0x40] + open(shim_code, 'rb').read()
     print(f'Image: ARM64 header + {len(blob) - 0x40}-byte probe shim (no UEFI)')
 else:
@@ -117,7 +125,7 @@ else:
 assert len(xnup) <= 0x4000000, f'XNUP container too big: {len(xnup):#x}'
 assert len(blob) <= length, f'Image {len(blob)} > {length} bytes'
 open(out, 'wb').write(blob + b'\0' * (length - len(blob)))
-if not shim_code:
+if not shim_code and not shim_image:
     print(f'Image: shim {len(shim)} + FD {len(fd)} + XNUP {len(xnup)} -> {length} bytes')
 EOF
 lz4 -f -q -B7 -BI --frame-crc "$WORK/Image" "$WORK/Image.lz4"
@@ -125,9 +133,11 @@ lz4 -d -c -q "$WORK/Image.lz4" | cmp - "$WORK/Image"
 
 # 4. Boot header v2 with the donor's DTB, ramdisk, addresses and cmdline.
 IMG="$OUT/$OUT_NAME"
+BOOT_RAMDISK="$WORK/donor/ramdisk"
+[ -n "$SHIM_IMAGE" ] && BOOT_RAMDISK="$WORK/sweetxnu.bin"
 python3 "$TOOLS/mkbootimg/mkbootimg.py" \
   --kernel "$WORK/Image.lz4" \
-  --ramdisk "$WORK/donor/ramdisk" \
+  --ramdisk "$BOOT_RAMDISK" \
   --dtb "$WORK/donor/dtb" \
   --cmdline "$(hdr cmdline)" \
   --base 0 \

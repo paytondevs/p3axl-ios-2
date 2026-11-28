@@ -240,6 +240,9 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False):
         ('stride', u32(fb_stride)),
     ]
     if bonito:
+        # Always present so shim/loader.c can patch in the bpp/stride it reads
+        # from the SDE source pipe (XNU's fbcon accepts 24 or 32).
+        fbcon_props.append(('bits-per-pixel', u32(fb_stride // fb_w * 8)))
         fbcon_props.append(('kickoff-reg', u64(0x0ae0201c)))
     fbcon = node('sweet-fbcon', fbcon_props)
 
