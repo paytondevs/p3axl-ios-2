@@ -13,3 +13,6 @@ __pycache__/
 *.bin
 *.img
 
+
+# live kernel logs from the phone (may contain device identifiers)
+logs/

@@ -1,0 +1,149 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b6c1a41..40b558b 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -51,6 +51,17 @@ static const struct {
+ 	const char *name;
+ 	uint32_t    off;
+ } usb_cbcr[] = {
++#if defined(ARM64_BOARD_CONFIG_BONITO)
++	/* SDM670 (Pixel 3a/3a XL), Pixel kernel gcc-sdm845.c halt registers. The
++	 * controller, wrapper and QUSB2 PHY addresses are the same as sweet's. */
++	{ "master", 0x0f00c },
++	{ "sleep", 0x0f010 },
++	{ "utmi", 0x0f014 },
++	{ "cfg-noc-axi", 0x0502c },
++	{ "aggre-axi", 0x8201c },
++	{ "ahb2phy", 0x6a004 },
++	{ "clkref", 0x8c008 },
++#else
+ 	{ "master", 0x0f010 },
+ 	{ "sleep", 0x0f014 },
+ 	{ "utmi", 0x0f018 },
+@@ -58,6 +69,7 @@ static const struct {
+ 	{ "aggre-axi", 0x8201c },
+ 	{ "ahb2phy", 0x6a004 },
+ 	{ "clkref", 0x8c010 },
++#endif
+ };
+ 
+ #define DWC3_PA                 0x0a600000
+@@ -489,6 +501,9 @@ ud_setup(void)
+ 
+ /* ---- network interface (ue0) ---- */
+ 
++/* A frame from the host's address (192.168.7.1) has arrived: it is configured. */
++static volatile bool ud_host_seen;
++
+ static void
+ ud_rx_arm(void)
+ {
+@@ -502,6 +517,15 @@ ud_rx_done(void)
+ 	ud_sync(UD_TRB_RX, 16);
+ 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+ 	ud_sync(UD_RX, UD_FRAME_MAX);
++	if (len >= 42 && len <= ETHER_MAX_LEN) {
++		/* ARP sender address or IPv4 source address = 192.168.7.1 */
++		static const uint8_t host[4] = { 192, 168, 7, 1 };
++		const uint8_t *f = (const uint8_t *)(ud.dma + UD_RX);
++		if (f[12] == 0x08 && ((f[13] == 0x06 && memcmp(f + 28, host, 4) == 0) ||
++		    (f[13] == 0x00 && memcmp(f + 26, host, 4) == 0))) {
++			ud_host_seen = true;
++		}
++	}
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
+@@ -801,40 +825,71 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ }
+ 
+ /*
+- * Live console log over USB Ethernet: every 100 ms the new bytes of the
+- * console ring (bsd/dev/sweet_ufs.c) go as UDP datagrams to
+- * 192.168.7.1:5140 (on the PC: nc -ukl 5140). Starts with the last 64 KiB
+- * so the boot is included. Nothing here may print (it would feed itself).
++ * Live console log over USB Ethernet: the bytes of the console ring
++ * (bsd/dev/sweet_ufs.c) go as UDP datagrams to 192.168.7.1:5140 (on the
++ * PC: nc -ukl 5140). Nothing is consumed until a frame from 192.168.7.1
++ * has been received, i.e. until the host has configured its side, and then
++ * the whole ring (up to 4 MiB, so the boot is included) is sent first: a
++ * datagram sent before the host answers ARP would be dropped silently, and
++ * ud_if_output drops when its 32-frame queue is full, so the sender paces
++ * itself on the queue. Nothing here may print (it would feed itself).
+  * Boot-arg sweetusblog=0 disables it.
+  */
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
+ 
++static unsigned
++ud_tx_room(void)
++{
++	lck_mtx_lock(ud.lock);
++	unsigned room = UD_TXQ - ud.txq_count;
++	lck_mtx_unlock(ud.lock);
++	return room;
++}
++
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	static char chunk[1400];
+ 	socket_t so = NULL;
+ 	struct sockaddr_in to;
+-	uint64_t pos = sweet_log_position();
++	uint64_t pos = 0;               /* sweet_log_copy clamps to the ring */
++	unsigned ticks = 0;
++	bool more = false;
+ 
+-	pos = pos > 65536 ? pos - 65536 : 0;
+ 	bzero(&to, sizeof(to));
+ 	to.sin_len = sizeof(to);
+ 	to.sin_family = AF_INET;
+ 	to.sin_port = htons(5140);
+ 	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
+ 	for (;;) {
+-		ud_sleep_ms(100);
++		ud_sleep_ms(more ? 10 : 100);
++		more = false;
+ 		if (!ud.configured) {
++			ud_host_seen = false;   /* unplugged: wait for the host again */
+ 			continue;
+ 		}
+ 		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+ 			so = NULL;
+ 			continue;
+ 		}
++		if (!ud_host_seen) {
++			/* One empty line a second makes the stack ask (ARP) for the host. */
++			if ((ticks++ % 10) == 0) {
++				char nl = '\n';
++				struct iovec iov = { .iov_base = &nl, .iov_len = 1 };
++				struct msghdr msg = {
++					.msg_name = &to, .msg_namelen = sizeof(to),
++					.msg_iov = &iov, .msg_iovlen = 1,
++				};
++				size_t sent = 0;
++				(void)sock_send(so, &msg, 0, &sent);
++			}
++			continue;
++		}
+ 		uint32_t n;
+-		while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
++		unsigned room = ud_tx_room();
++		while (room > 8 && (n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
+ 			struct iovec iov = { .iov_base = chunk, .iov_len = n };
+ 			struct msghdr msg = {
+ 				.msg_name = &to, .msg_namelen = sizeof(to),
+@@ -842,8 +897,11 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 			};
+ 			size_t sent = 0;
+ 			if (sock_send(so, &msg, 0, &sent) != 0) {
+-				break;          /* no route/ARP yet: retry later */
++				pos -= n;       /* not sent: keep it for the next round */
++				break;
+ 			}
++			room--;
++			more = true;
+ 		}
+ 	}
+ }

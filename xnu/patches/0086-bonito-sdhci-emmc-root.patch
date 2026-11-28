@@ -12,10 +12,10 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..031dea3
+index 0000000..833a031
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,872 @@
+@@ -0,0 +1,883 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
@@ -65,8 +65,10 @@ index 0000000..031dea3
 +
 +/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-+/* bsd/dev/sweet_keys.c */
++/* bsd/dev/sweet_keys.c, sweet_sample.c, sweet_usb.c */
 +extern void sweet_keys_init(void);
++extern void sweet_sample_start(void);
++extern void sweet_usb_probe(void);
 +
 +#define SDHCI_HC_BASE           0x007c4000UL
 +#define SDHCI_CQ_BASE           0x007c5000UL
@@ -870,6 +872,15 @@ index 0000000..031dea3
 +	 * votes a sweet-only RPMh regulator and must not run on this board.
 +	 */
 +	sweet_keys_init();
++	/*
++	 * Diagnostics the sweet UFS root starts as well: the process sampler
++	 * (boot-arg sweetsample) and the USB probe (sweetusb=1 reports the
++	 * controller state, sweetusb=2 also starts the CDC-ECM device and the
++	 * live console log to 192.168.7.1:5140; same DWC3/QUSB2 addresses on
++	 * SDM670, clock offsets in sweet_usb.c).
++	 */
++	sweet_sample_start();
++	sweet_usb_probe();
 +	return 0;
 +}
 +
