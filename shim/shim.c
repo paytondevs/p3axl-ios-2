@@ -394,110 +394,127 @@ void shim_main(uint64_t dtb)
 	 */
 #ifdef KICK_LAB
 	/*
-	 * Lab v8 (2026-11-27). Lab v7: after our one frame PP0's write pointer
-	 * (PP_LINE_COUNT) sits at 0x8AC = vdisplay (frame fully sent) and later
-	 * STARTs are ignored. The Pixel 3a kernel (msm-4.9 sde_encoder.c,
-	 * sde_encoder_trigger_kickoff_pending) writes CTL_PREPARE (0x0d0) = 1
-	 * for the command-mode master CTL before every commit, then FLUSH and
-	 * START; earlier labs never wrote PREPARE. Frame 1 = readout; then:
-	 *   V1 PREPARE + START
-	 *   V2 PREPARE + FLUSH(VIG0|LM0|CTL|INTF1 = 0x40020041) + START
-	 *   V3 ext TE off, PREPARE, FLUSH, START, ext TE on (Linux pre/post kickoff)
-	 *   V4 DSI CMD_MODE_MDP_SW_TRIGGER (0x094; lab v6/v7 wrote 0x090)
-	 * then a 10-step ticker using the V3 sequence. Each variant draws its
-	 * "WORKED" line first. Post-frame state goes to the RAM record
-	 * (0xA1B10000, lab id 8) for the next boot, as in lab v7.
+	 * Lab v9 (2026-11-27). Lab v8: ABL left PP0 autorefresh ON
+	 * (0x80000001) and the PP0 write pointer kept moving for the whole run,
+	 * so the display engine believed it was sending frames, yet nothing
+	 * after frame 1 reached the panel; PREPARE/FLUSH/START and the DSI MDP
+	 * SW trigger did not help. Look past the engine: read the DSI0 error
+	 * registers (msm-4.9 dsi_ctrl_hw_cmn_get_error_status) before and after
+	 * frame 1 and try the Linux recoveries:
+	 *   V1 clear all DSI error status, PREPARE+FLUSH+START
+	 *   V2 PP0 autorefresh off, PREPARE+FLUSH+START
+	 *   V3 DSI soft reset (dsi_ctrl_hw_cmn_soft_reset), PREPARE+FLUSH+START
+	 *   V4 PP0 autorefresh on, no START (Linux's autorefresh mode)
+	 * then a 10-step ticker with PREPARE+FLUSH+START. RAM record id 9.
 	 */
 #define R(a) rd32(0x0ae00000UL + (a))
 #define D(a) rd32(0x0ae94000UL + (a))
+#define DW(a, v) wr32(0x0ae94000UL + (a), (v))
 #define LAB_REC 0xa1b10000UL
 #define FLUSH_MASK 0x40020041U
+#define KICK() do { wr32(0x0ae020d0UL, 1); wr32(0x0ae02018UL, FLUSH_MASK); \
+		__asm__ volatile("dsb sy" ::: "memory"); con_kick_now(); } while (0)
 	volatile uint32_t *rec = (volatile uint32_t *)LAB_REC;
 	con_kick_enabled = 0;
 	con_clear(BLACK);
-	if (rec[0] == 0x4c41424eU && rec[1] == 8) {
+	if (rec[0] == 0x4c41424eU && rec[1] == 9) {
 		con_hex2("PREV", "boot#", rec[2], "words=", rec[3]);
-		con_hex2("p 1s", "lc=", rec[4], "prep=", rec[5]);
+		con_hex2("p fifo", "", rec[4], "ack=", rec[5]);
+		con_hex2("p phy", "", rec[6], "tmo=", rec[7]);
+		con_hex2("p clkst", "", rec[8], "st=", rec[9]);
+		con_hex2("p int", "", rec[10], "", 0);
 		for (int v = 1; v <= 4; v++) {
 			char l[] = "p V0";
 			l[3] = '0' + v;
-			con_hex2(l, "lc=", rec[4 + 2 * v], "prep=", rec[5 + 2 * v]);
+			con_hex2(l, "fifo=", rec[8 + 3 * v], "st=", rec[9 + 3 * v]);
 		}
-		con_hex2("p tick", "lc=", rec[14], "prep=", rec[15]);
 		rec[0] = 0;
 	} else {
-		con_str("PREV", "no record (first lab 8 boot)");
+		con_str("PREV", "no record (first lab 9 boot)");
 	}
-	uint32_t boot = (rec[1] == 8 ? rec[2] : 0) + 1;
-	con_hex2("NOW", "boot#", boot, "prep=", R(0x20d0));
-	con_hex2("CTL fl", "", R(0x2018), "st=", R(0x201c));
-	con_hex2("PP0 vs", "", R(0x71004), "ar=", R(0x71030));
-	uint32_t lc0 = R(0x7102c);
-	delay_ms(50);
-	con_hex2("PP0 lc", "", lc0, "50ms=", R(0x7102c));
-	con_hex2("PP0 icv", "", R(0x71014), "vi=", R(0x71010));
-	con_hex2("DSI st", "", D(0x008), "int=", D(0x110));
-	con_hex2("DSI trig", "", D(0x084), "lane=", D(0x0a8));
-	con_hex2("DSI lctl", "", D(0x0ac), "mdp=", D(0x040));
+	uint32_t boot = (rec[1] == 9 ? rec[2] : 0) + 1;
+	con_hex2("NOW", "boot#", boot, "ar=", R(0x71030));
+	con_hex2("DSI fifo", "", D(0x00c), "ack=", D(0x068));
+	con_hex2("DSI phy", "", D(0x0b4), "tmo=", D(0x0c0));
+	con_hex2("DSI clks", "", D(0x120), "st=", D(0x008));
+	con_hex2("DSI int", "", D(0x110), "emask=", D(0x10c));
+	con_hex2("DSI ctrl", "", D(0x004), "lane=", D(0x0a8));
 	con_kick_now();					/* frame 1 */
 
 	uint32_t w[24];
 	int n = 0;
 	w[n++] = 0x4c41424eU;
-	w[n++] = 8;
+	w[n++] = 9;
 	w[n++] = boot;
 	w[n++] = 0;
 	delay_ms(1000);
-	w[n++] = R(0x7102c);
-	w[n++] = R(0x20d0);
+	w[n++] = D(0x00c);
+	w[n++] = D(0x068);
+	w[n++] = D(0x0b4);
+	w[n++] = D(0x0c0);
+	w[n++] = D(0x120);
+	w[n++] = D(0x008);
+	w[n++] = D(0x110);
 	for (int v = 1; v <= 4; v++) {
-		con_set_row(20 + v);
+		con_set_row(16 + v);
 		char lab[] = "V0";
 		lab[1] = '0' + v;
-		con_str(lab, v == 1 ? "PREPARE+START: WORKED" :
-			     v == 2 ? "PREPARE+FLUSH+START: WORKED" :
-			     v == 3 ? "TE off/PREP/FLUSH/START/TE on: WORKED" : "DSI MDP SW trigger: WORKED");
+		con_str(lab, v == 1 ? "DSI errors cleared: WORKED" :
+			     v == 2 ? "autorefresh off+kick: WORKED" :
+			     v == 3 ? "DSI soft reset+kick: WORKED" : "autorefresh only: WORKED");
 		__asm__ volatile("dsb sy" ::: "memory");
-		if (v == 3)
-			wr32(0x0ae71004UL, R(0x71004) & ~(1U << 20));	/* external TE off */
-		if (v <= 3)
-			wr32(0x0ae020d0UL, 1);				/* CTL_PREPARE */
-		if (v >= 2 && v <= 3)
-			wr32(0x0ae02018UL, FLUSH_MASK);
-		__asm__ volatile("dsb sy" ::: "memory");
-		if (v == 4)
-			wr32(0x0ae94094UL, 1);
-		else
-			con_kick_now();
-		if (v == 3) {
-			delay_ms(50);
-			wr32(0x0ae71004UL, R(0x71004) | (1U << 20));	/* external TE on */
+		if (v == 1) {
+			DW(0x0b4, D(0x0b4));	/* write-1-to-clear, as clear_error_status */
+			DW(0x00c, D(0x00c));
+			DW(0x068, D(0x068));
+			DW(0x0c0, D(0x0c0));
+			DW(0x120, D(0x120) & (1U << 16));
+			DW(0x008, D(0x008) & (1U << 31));
+			KICK();
+		} else if (v == 2) {
+			wr32(0x0ae71030UL, 0);
+			delay_ms(20);
+			KICK();
+		} else if (v == 3) {
+			uint32_t ctl = D(0x004), clk = D(0x11c);
+			DW(0x004, ctl & ~7U);
+			__asm__ volatile("dsb sy" ::: "memory");
+			DW(0x11c, clk | 0x23f | (1U << 8) | (1U << 9) | (1U << 11) | (1U << 21));
+			__asm__ volatile("dsb sy" ::: "memory");
+			DW(0x118, 1);
+			__asm__ volatile("dsb sy" ::: "memory");
+			delay_ms(1);
+			DW(0x118, 0);
+			__asm__ volatile("dsb sy" ::: "memory");
+			DW(0x11c, clk);
+			__asm__ volatile("dsb sy" ::: "memory");
+			DW(0x004, ctl);
+			__asm__ volatile("dsb sy" ::: "memory");
+			delay_ms(5);
+			KICK();
+		} else {
+			wr32(0x0ae71030UL, 0x80000001U);
 		}
 		delay_ms(2500);
+		w[n++] = D(0x00c);
+		w[n++] = D(0x008);
 		w[n++] = R(0x7102c);
-		w[n++] = R(0x20d0);
 	}
 	for (int t = 1; t <= 10; t++) {
-		con_set_row(27);
+		con_set_row(23);
 		con_hex2("TICK", "n=", t, "of=", 10);
 		__asm__ volatile("dsb sy" ::: "memory");
-		wr32(0x0ae71004UL, R(0x71004) & ~(1U << 20));
-		wr32(0x0ae020d0UL, 1);
-		wr32(0x0ae02018UL, FLUSH_MASK);
-		__asm__ volatile("dsb sy" ::: "memory");
-		con_kick_now();
-		delay_ms(50);
-		wr32(0x0ae71004UL, R(0x71004) | (1U << 20));
-		delay_ms(450);
+		KICK();
+		delay_ms(480);
 	}
-	w[n++] = R(0x7102c);
-	w[n++] = R(0x20d0);
 	w[3] = n;
 	for (int i = 0; i < n; i++)
 		rec[i] = w[i];
 	__asm__ volatile("dsb sy" ::: "memory");
 #undef R
 #undef D
+#undef DW
+#undef KICK
 	delay_ms(1000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
