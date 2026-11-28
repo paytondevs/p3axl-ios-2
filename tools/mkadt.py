@@ -243,7 +243,12 @@ def build(seed=None, qemu=False, highmem=False, bonito=False, sargo=False):
         # Always present so shim/loader.c can patch in the bpp/stride it reads
         # from the SDE source pipe (XNU's fbcon accepts 24 or 32).
         fbcon_props.append(('bits-per-pixel', u32(fb_stride // fb_w * 8)))
-        fbcon_props.append(('kickoff-reg', u64(0x0ae0201c)))
+        # kickoff-reg makes XNU write SDE CTL0 START after drawing. On sargo
+        # that breaks the panel stream (one frame, then DSI FIFO underflows):
+        # ABL leaves PP0 autorefresh running and the shim keeps it on, so the
+        # panel follows the buffer by itself. Bonito is untested either way.
+        if not sargo:
+            fbcon_props.append(('kickoff-reg', u64(0x0ae0201c)))
     fbcon = node('sweet-fbcon', fbcon_props)
 
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).

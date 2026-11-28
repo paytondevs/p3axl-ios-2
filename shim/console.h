@@ -53,25 +53,23 @@ extern struct sspp_state sspp[SDE_NUM_SSPP];
 extern uint32_t ctl0_regs[5];
 
 /*
- * Paint 16 MiB of the splash region white and refresh (format-agnostic
- * "alive" marker, like probe 1), then read CTL0's layer-mixer staging and
- * only the source pipes it stages, and pick the geometry. Reading an SSPP
- * that ABL left clock-gated hangs the bus (2026-11-27: reading all five
- * froze the first shim on its white screen). Progress shows as black bands
- * counted from the top: 1 = about to read CTL0, 2 = about to read the staged
- * pipes, 3 = done; then the screen clears to black for the status text.
- * Must run before anything else draws.
+ * Read the layout from CTL0 and the pipe(s) it stages (never an unstaged
+ * SSPP: that read hangs the bus). Draws nothing and never kicks.
  */
 void con_init(void);
-void con_kick(void);			/* no-op while con_kick_enabled == 0 */
+/* CTL_START. Gated (con_kick_enabled, default 0): see console.c for why. */
+void con_kick(void);
 void con_kick_now(void);
 extern int con_kick_enabled;
-void con_kick_flush(void);			/* CTL_FLUSH (known blocks) then CTL_START */
-void con_fill_raw(uint64_t bytes, uint64_t v);	/* fill from 0x9c000000, format-agnostic */
-void con_hold_s(unsigned s);
+/* Make sure PP0 autorefresh is on; returns the register value found. */
+uint32_t con_autorefresh_on(void);
+/* 1 if autorefresh frames complete and the DSI FIFOs are error free (takes 250 ms). */
+int con_live_check(uint32_t *intr, uint32_t *fifo);
+void con_delay_ms(unsigned ms);
 void con_clear(uint32_t bg);
 void con_skip(void);
 void con_set_row(int r);
+int con_get_row(void);
 void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);
 /* label, then "a=xxxxxxxx b=xxxxxxxx" style pairs of 32-bit values */

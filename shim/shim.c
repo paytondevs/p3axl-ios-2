@@ -46,6 +46,15 @@
 
 #define NR_CPUS			8
 
+/*
+ * Small RAM record that survives a warm reset (inside Linux's alt_ramoops
+ * reservation, which ABL leaves alone and which is outside the xnu window):
+ * [0] magic, [1] live-refresh verdict, [2] last loader stage, [3] MDP INTR
+ * status, [4] DSI0 FIFO_STATUS. Shown as PREV on the next shim boot.
+ */
+#define SHIM_REC		0xa1b10000UL
+#define SHIM_REC_MAGIC		0x5348494dU	/* "SHIM" */
+
 #define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " r : "=r"(_v)); _v; })
 #define wsr(r, v) __asm__ volatile("msr " r ", %0" : : "r"((uint64_t)(v)))
 #define isb() __asm__ volatile("isb" ::: "memory")
@@ -113,6 +122,13 @@ static void __attribute__((noreturn)) reset(unsigned after_s)
 		__asm__ volatile("wfe");
 }
 
+void shim_stage(uint32_t n)
+{
+	volatile uint32_t *rec = (volatile uint32_t *)SHIM_REC;
+	rec[2] = n;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 /* ---- exceptions ---- */
 
 static void irq_handler(void)
@@ -164,22 +180,9 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 
 static uintptr_t find_gicr(void);
 
-#ifdef KICK_LAB
-static volatile uint32_t lab_kicked;
-#endif
-
 void secondary_main(uint64_t idx)
 {
 	sec_mpidr[idx] = rsr("mpidr_el1") | (1ULL << 63);
-#ifdef KICK_LAB
-	if (idx == 1) {
-		delay_ms(7000);
-		con_kick_now();
-		lab_kicked = 1;
-		__asm__ volatile("dsb sy" ::: "memory");
-		smc(PSCI_CPU_OFF, 0, 0, 0);
-	}
-#endif
 	if (idx == 1) {
 		uintptr_t r = find_gicr();
 		if (r) {
@@ -387,138 +390,58 @@ void shim_main(uint64_t dtb)
 	struct mmu_info mi;
 
 	/*
-	 * 1. White screen (format-agnostic "shim alive"), read the SDE pipes.
-	 * 2. Black screen with the pipe table and the geometry in use.
-	 * 3. Boot the xnu payload from the ramdisk (MMU stays off); on any
-	 *    loader error show it for 60 s, then reboot into fastboot.
+	 * Display rule (console.c): never CTL_START, rely on PP0 autorefresh.
+	 * 1. Read the layout, make sure autorefresh is on, draw the status screen.
+	 * 2. LIVE counter: six updates, 0.5 s apart, with no kick. Seeing it count
+	 *    on the panel proves live refresh. The same result is also measured
+	 *    (autorefresh-done status returns, DSI FIFOs error free) and kept in
+	 *    the RAM record for the next boot's PREV line.
+	 * 3. Only if that measurement fails: one CTL_START so this screen is at
+	 *    least visible once.
+	 * 4. Boot the xnu payload from the ramdisk (MMU stays off); on a loader
+	 *    error show it for 60 s, then reset.
 	 */
-#ifdef KICK_LAB
-	/*
-	 * Lab v10 (2026-11-27). Lab v9: after our frame DSI0 FIFO_STATUS =
-	 * 0x99991090: CMD_MDP_FIFO_UNDERFLOW (bit 7) and HS FIFO underflow on
-	 * all four data lanes (19/23/27/31); clearing them they came back; a DSI
-	 * soft reset left the DSI idle and clean but still no new frame. A
-	 * starved MDP->DSI path usually means a slow MDP core or pixel clock (or
-	 * DDR bandwidth). Frame 1 shows the DISP_CC RCGs (msm-4.9
-	 * dispcc-sdm845.c: cmd_rcgr; CFG = +4 with SRC_SEL [10:8] and
-	 * SRC_DIV [4:0] = 2*div-1; M/N/D = +8/+0xc/+0x10) and DISP_CC PLL0.
-	 *   V1 if the MDP RCG runs from XO (SRC_SEL 0): switch it to GPLL0/2
-	 *      (300 MHz, a Linux table entry: SRC_SEL 4, DIV field 3), then DSI
-	 *      soft reset and PREPARE+FLUSH+START; otherwise only the reset+kick
-	 * then a 10-step ticker. RAM record id 10.
-	 */
-#define R(a) rd32(0x0ae00000UL + (a))
-#define D(a) rd32(0x0ae94000UL + (a))
-#define C(a) rd32(0x0af00000UL + (a))
-#define DW(a, v) wr32(0x0ae94000UL + (a), (v))
-#define LAB_REC 0xa1b10000UL
-#define FLUSH_MASK 0x40020041U
-#define KICK() do { wr32(0x0ae020d0UL, 1); wr32(0x0ae02018UL, FLUSH_MASK); \
-		__asm__ volatile("dsb sy" ::: "memory"); con_kick_now(); } while (0)
-	volatile uint32_t *rec = (volatile uint32_t *)LAB_REC;
-	con_kick_enabled = 0;
-	con_clear(BLACK);
-	if (rec[0] == 0x4c41424eU && rec[1] == 10) {
-		con_hex2("PREV", "boot#", rec[2], "words=", rec[3]);
-		con_hex2("p 1s", "fifo=", rec[4], "st=", rec[5]);
-		con_hex2("p mdp", "cmd=", rec[6], "cfg=", rec[7]);
-		con_hex2("p V1", "fifo=", rec[8], "st=", rec[9]);
-		con_hex2("p V1", "lc=", rec[10], "mdpcfg=", rec[11]);
-		con_hex2("p tick", "fifo=", rec[12], "st=", rec[13]);
-		rec[0] = 0;
-	} else {
-		con_str("PREV", "no record (first lab 10 boot)");
-	}
-	uint32_t boot = (rec[1] == 10 ? rec[2] : 0) + 1;
-	con_hex2("NOW", "boot#", boot, "ar=", R(0x71030));
-	con_hex2("MDP rcg", "cmd=", C(0x2088), "cfg=", C(0x208c));
-	con_hex2("PCLK0", "cmd=", C(0x2058), "cfg=", C(0x205c));
-	con_hex2("PCLK0", "m=", C(0x2060), "n=", C(0x2064));
-	con_hex2("PCLK0", "d=", C(0x2068), "", 0);
-	con_hex2("BYTE0", "cmd=", C(0x20d0), "cfg=", C(0x20d4));
-	con_hex2("BYTE0", "div=", C(0x20e8), "", 0);
-	con_hex2("ESC0", "cmd=", C(0x2108), "cfg=", C(0x210c));
-	con_hex2("VSYNC", "cmd=", C(0x20b8), "cfg=", C(0x20bc));
-	con_hex2("PLL0", "mode=", C(0x0000), "l=", C(0x0004));
-	con_hex2("DSI", "fifo=", D(0x00c), "st=", D(0x008));
-	con_kick_now();					/* frame 1 */
-
-	uint32_t w[16];
-	int n = 0;
-	w[n++] = 0x4c41424eU;
-	w[n++] = 10;
-	w[n++] = boot;
-	w[n++] = 0;
-	delay_ms(1000);
-	w[n++] = D(0x00c);
-	w[n++] = D(0x008);
-	w[n++] = C(0x2088);
-	w[n++] = C(0x208c);
-	con_set_row(20);
-	con_str("V1", "MDP clk/DSI reset+kick: WORKED");
-	if (((C(0x208c) >> 8) & 7) == 0) {
-		wr32(0x0af0208cUL, (C(0x208c) & ~0x71fU) | (4U << 8) | 3U);	/* GPLL0, /2 */
-		__asm__ volatile("dsb sy" ::: "memory");
-		wr32(0x0af02088UL, C(0x2088) | 1);				/* UPDATE */
-		for (int i = 0; i < 100000 && (C(0x2088) & 1); i++)
-			;
-	}
-	{
-		uint32_t ctl = D(0x004), clk = D(0x11c);
-		DW(0x004, ctl & ~7U);
-		__asm__ volatile("dsb sy" ::: "memory");
-		DW(0x11c, clk | 0x23f | (1U << 8) | (1U << 9) | (1U << 11) | (1U << 21));
-		__asm__ volatile("dsb sy" ::: "memory");
-		DW(0x118, 1);
-		__asm__ volatile("dsb sy" ::: "memory");
-		delay_ms(1);
-		DW(0x118, 0);
-		__asm__ volatile("dsb sy" ::: "memory");
-		DW(0x11c, clk);
-		DW(0x004, ctl);
-		__asm__ volatile("dsb sy" ::: "memory");
-	}
-	wr32(0x0ae71030UL, 0);		/* autorefresh off: manual kicks only */
-	delay_ms(20);
-	KICK();
-	delay_ms(2500);
-	w[n++] = D(0x00c);
-	w[n++] = D(0x008);
-	w[n++] = R(0x7102c);
-	w[n++] = C(0x208c);
-	for (int t = 1; t <= 10; t++) {
-		con_set_row(22);
-		con_hex2("TICK", "n=", t, "of=", 10);
-		__asm__ volatile("dsb sy" ::: "memory");
-		KICK();
-		delay_ms(480);
-	}
-	w[n++] = D(0x00c);
-	w[n++] = D(0x008);
-	w[3] = n;
-	for (int i = 0; i < n; i++)
-		rec[i] = w[i];
-	__asm__ volatile("dsb sy" ::: "memory");
-#undef R
-#undef D
-#undef C
-#undef DW
-#undef KICK
-	delay_ms(1000);
-	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
-	__asm__ volatile("dsb sy" ::: "memory");
-	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
-	wr32(PSHOLD, 0);
-	for (;;)
-		__asm__ volatile("wfe");
-#endif
 	stage = "console";
+	volatile uint32_t *rec = (volatile uint32_t *)SHIM_REC;
 	con_init();
+	uint32_t ar_was = con_autorefresh_on();
 	con_clear(BLACK);
-	con_str("SHIM", "p3a xnu shim (sargo/bonito)");
-	con_hex2("EL", "cur=", (uint32_t)(rsr("currentel") >> 2), "mpidr=", (uint32_t)rsr("mpidr_el1"));
+	con_str("SHIM", "p3a xnu shim, autorefresh mode");
+	if (rec[0] == SHIM_REC_MAGIC)
+		con_hex2("PREV", "live=", rec[1], "stage=", rec[2]);
+	else
+		con_str("PREV", "no record");
+	if (rec[0] == SHIM_REC_MAGIC)
+		con_hex2("PREV", "intr=", rec[3], "fifo=", rec[4]);
+	con_hex2("EL", "cur=", (uint32_t)(rsr("currentel") >> 2), "ar_was=", ar_was);
 	con_hex2("DTB", "at=", dtb, "magic=", dtb ? __builtin_bswap32(rd32(dtb)) : 0);
 	con_report();
+	int live_row = 0;
+	uint32_t intr = 0, fifo = 0;
+	int live = 0;
+	for (int t = 1; t <= 6; t++) {
+		if (t == 1)
+			live_row = con_get_row();
+		con_set_row(live_row);
+		con_hex2("LIVE", "count=", t, "of=", 6);
+		if (t == 3)
+			live = con_live_check(&intr, &fifo);
+		else
+			con_delay_ms(500);
+	}
+	rec[0] = SHIM_REC_MAGIC;
+	rec[1] = live;
+	rec[2] = 0;
+	rec[3] = intr;
+	rec[4] = fifo;
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_hex2("LIVE", "intr=", intr, "fifo=", fifo);
+	if (live) {
+		con_str("LIVE", "autorefresh frames completing");
+	} else {
+		con_str("LIVE", "NOT refreshing: one CTL_START");
+		con_kick_now();
+	}
 	con_skip();
 	stage = "loader";
 	const char *why = loader_boot(dtb);

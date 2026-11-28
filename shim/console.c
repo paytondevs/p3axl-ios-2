@@ -2,13 +2,21 @@
  * Minimal text console on the ABL splash framebuffer. With the MMU off
  * every access is Device memory, so stay aligned (-mstrict-align).
  *
- * SDM670 panels (bonito sofef00, sargo s6e3fa7) are MIPI DSI command mode:
- * the panel only shows new pixels after SDE CTL0 START (0x0ae0201c) pushes
- * a frame. Probe 1 (uefi/probes/shim-probe.S) proved that write refreshes
- * the sargo panel from this environment.
- *
- * The buffer's stride and bytes per pixel are not guessed: con_init reads
- * them from the SDE source pipe (SSPP) ABL left fetching the splash.
+ * SDM670 panels (bonito sofef00, sargo s6e3fa7) are MIPI DSI command mode.
+ * What the sargo labs established (NOTES.md, 2026-11-27):
+ *  - Layout: VIG0 fetches 1080x2220, 4 bytes/pixel, stride 4320 from
+ *    0x9c000000. con_init reads it back from CTL0 and the staged pipe; never
+ *    read an unstaged SSPP (it hangs the bus).
+ *  - ABL normally leaves PP0 autorefresh on (PP_AUTOREFRESH_CONFIG =
+ *    0x80000001): the engine re-sends the buffer on every panel TE and the
+ *    DSI FIFO status is clean.
+ *  - A CTL_START in that state yields one frame and then DSI FIFO underflows
+ *    (CMD_MDP + all HS lanes) on every later frame; FLUSH, PREPARE, clearing
+ *    errors, a DSI soft reset and re-arming autorefresh did not recover it.
+ *    Linux never issues CTL_START while autorefresh is on
+ *    (sde_encoder_phys_cmd_trigger_start).
+ * So this console never kicks: it relies on autorefresh, enabling it if ABL
+ * left it off. con_kick_now() remains only as a one-shot last resort.
  */
 #include "console.h"
 #include "font.h"
@@ -25,6 +33,15 @@
 #define SSPP_SRC_YSTRIDE0	0x24	/* plane 0 stride in bits 15:0 */
 #define SSPP_SRC_FORMAT		0x30	/* bits 10:9 = bytes per pixel - 1 */
 
+#define PP0_AUTOREFRESH		(SDE_MDP_BASE + 0x71030)
+#define MDP_INTR_STATUS		(SDE_MDP_BASE + 0x1014)
+#define MDP_INTR_CLEAR		(SDE_MDP_BASE + 0x1018)
+#define INTR_PP0_DONE		(1U << 8)
+#define INTR_PP0_AUTOREFRESH	(1U << 20)
+#define DSI0_FIFO_STATUS	0x0ae9400cUL
+/* CMD_MDP underflow (7), DLN0-3 HS FIFO overflow/underflow (18/19, 22/23, 26/27, 30/31) */
+#define DSI_FIFO_ERRORS		0xcccc0080U
+
 uintptr_t fb_base = FB_BASE_DEFAULT;
 uint32_t fb_w = FB_W_DEFAULT, fb_h = FB_H_DEFAULT;
 uint32_t fb_stride = FB_STRIDE_DEFAULT, fb_bpp = FB_BPP_DEFAULT;
@@ -32,14 +49,11 @@ int fb_detected;
 struct sspp_state sspp[SDE_NUM_SSPP];
 uint32_t ctl0_regs[5];
 
-#define ALIVE_FILL	0x1000000UL	/* 16 MiB: whole panel for any stride up to ~7.5 KB */
-#define BAND_STEP	0x180000UL	/* ~360 rows apart at 4352 bytes per row */
-#define BAND_LEN	0x40000UL	/* ~60 rows */
-
 static uint32_t con_bg;
 static int row;
 
 static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
+static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
 
 static void delay_ticks(uint64_t ticks)
 {
@@ -57,7 +71,13 @@ static uint64_t cntfrq(void)
 	return f ? f : 19200000;
 }
 
-int con_kick_enabled = 1;
+void con_delay_ms(unsigned ms)
+{
+	delay_ticks(cntfrq() / 1000 * ms);
+}
+
+/* Off by default: a CTL_START breaks the autorefresh stream (see the header). */
+int con_kick_enabled;
 
 void con_kick(void)
 {
@@ -69,39 +89,31 @@ void con_kick(void)
 void con_kick_now(void)
 {
 	__asm__ volatile("dsb sy" ::: "memory");
-	*(volatile uint32_t *)SDE_CTL0_START = 1;
+	wr32(SDE_CTL0_START, 1);
 	__asm__ volatile("dsb sy" ::: "memory");
 	delay_ticks(cntfrq() / 50);	/* 20 ms: one 60 Hz command-mode transfer */
 }
 
-/*
- * Linux's SDE command-mode kickoff writes CTL_FLUSH (latch the double-
- * buffered pipe/mixer/interface registers) before CTL_START. Mask for the
- * SDM670 blocks ABL may use: VIG0/1 (bits 0,1), LM0/1 (6,7), DMA0/1 (11,12),
- * CTL (17), DMA2 (24), INTF0-3 (28-31).
- */
-#define SDE_CTL0_FLUSH		(SDE_CTL0_BASE + 0x18)
-#define SDE_FLUSH_MASK		((1U << 0) | (1U << 1) | (1U << 6) | (1U << 7) | (1U << 11) | \
-				 (1U << 12) | (1U << 17) | (1U << 24) | (0xfU << 28))
-
-void con_kick_flush(void)
+uint32_t con_autorefresh_on(void)
 {
-	__asm__ volatile("dsb sy" ::: "memory");
-	*(volatile uint32_t *)SDE_CTL0_FLUSH = SDE_FLUSH_MASK;
-	__asm__ volatile("dsb sy" ::: "memory");
-	con_kick();
+	uint32_t was = rd32(PP0_AUTOREFRESH);
+	if (!(was & (1U << 31))) {
+		/* every TE (frame_count 1), as Linux setup_autorefresh; no CTL_START */
+		wr32(PP0_AUTOREFRESH, (1U << 31) | 1);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	return was;
 }
 
-void con_fill_raw(uint64_t bytes, uint64_t v)
+int con_live_check(uint32_t *intr, uint32_t *fifo)
 {
-	volatile uint64_t *f = (volatile uint64_t *)FB_BASE_DEFAULT;
-	for (uint64_t i = 0; i < bytes / 8; i++)
-		f[i] = v;
-}
-
-void con_hold_s(unsigned s)
-{
-	delay_ticks(cntfrq() * s);
+	/* The sticky "PP0 autorefresh done" status must come back after a clear. */
+	wr32(MDP_INTR_CLEAR, INTR_PP0_DONE | INTR_PP0_AUTOREFRESH);
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_delay_ms(250);
+	*intr = rd32(MDP_INTR_STATUS);
+	*fifo = rd32(DSI0_FIFO_STATUS);
+	return (*intr & INTR_PP0_AUTOREFRESH) && !(*fifo & DSI_FIFO_ERRORS);
 }
 
 static inline void put_px(uint32_t x, uint32_t y, uint32_t c)
@@ -115,20 +127,6 @@ static inline void put_px(uint32_t x, uint32_t y, uint32_t c)
 		b[1] = (uint8_t)(c >> 8);
 		b[2] = (uint8_t)(c >> 16);
 	}
-}
-
-static void fill64(uintptr_t a, uint64_t n, uint64_t v)
-{
-	volatile uint64_t *f = (volatile uint64_t *)a;
-	for (uint64_t i = 0; i < n / 8; i++)
-		f[i] = v;
-}
-
-/* Progress mark n (0-based): a black band, n-th from the top in any layout. */
-static void con_mark(int n)
-{
-	fill64(FB_BASE_DEFAULT + (uint64_t)n * BAND_STEP, BAND_LEN, 0);
-	con_kick();
 }
 
 /*
@@ -152,20 +150,14 @@ static uint32_t pipe_stage(int i, uint32_t layer, uint32_t ext2)
 
 void con_init(void)
 {
-	/* 1. Format-agnostic alive marker: every byte 0xff is white in any layout. */
-	fill64(FB_BASE_DEFAULT, ALIVE_FILL, ~0ULL);
-	con_kick();
-
-	/* 2. Which pipes does CTL0 stage? (CTL0 is live: its START refreshes the panel.) */
-	con_mark(0);
+	/* Which pipes does CTL0 stage? Reads only; nothing is drawn or kicked here. */
 	ctl0_regs[0] = rd32(SDE_CTL0_BASE + 0x00);	/* CTL_LAYER(LM0) */
 	ctl0_regs[1] = rd32(SDE_CTL0_BASE + 0x04);	/* CTL_LAYER(LM1) */
 	ctl0_regs[2] = rd32(SDE_CTL0_BASE + 0x14);	/* CTL_TOP */
 	ctl0_regs[3] = rd32(SDE_CTL0_BASE + 0x40);	/* CTL_LAYER_EXT(LM0) */
 	ctl0_regs[4] = rd32(SDE_CTL0_BASE + 0x70);	/* CTL_LAYER_EXT2(LM0) */
 
-	/* 3. Read only the staged pipes. */
-	con_mark(1);
+	/* Read only the staged pipes. */
 	static const uint32_t off[SDE_NUM_SSPP] = { 0x5000, 0x7000, 0x25000, 0x27000, 0x29000 };
 	uint32_t layers = ctl0_regs[0] | ctl0_regs[1];
 	for (int i = 0; i < SDE_NUM_SSPP; i++) {
@@ -179,9 +171,8 @@ void con_init(void)
 		sspp[i].ystride = rd32(b + SSPP_SRC_YSTRIDE0);
 		sspp[i].format = rd32(b + SSPP_SRC_FORMAT);
 	}
-	con_mark(2);
 
-	/* 4. Adopt the first plausible staged pipe; its address may be an SMMU IOVA. */
+	/* Adopt the first plausible staged pipe; its address may be an SMMU IOVA. */
 	for (int i = 0; i < SDE_NUM_SSPP && !fb_detected; i++) {
 		uint32_t w = sspp[i].size & 0xffff, h = sspp[i].size >> 16;
 		uint32_t bpp = ((sspp[i].format >> 9) & 3) + 1;
@@ -254,6 +245,11 @@ void con_skip(void)
 void con_set_row(int r)
 {
 	row = r;
+}
+
+int con_get_row(void)
+{
+	return row;
 }
 
 void con_str(const char *label, const char *s)
