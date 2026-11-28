@@ -1,0 +1,231 @@
+#!/bin/bash
+# macOS port of tools/mkiosroot.sh: build the iOS root for the userdata
+# partition (one case-sensitive journaled HFS+ volume holding the OS root
+# filesystem plus its cryptexes), then apply tools/sweet-root-tweaks.py.
+#
+#   tools/mkiosroot-macos.sh RESTORE.ipsw OUT.img [SIZE]
+#   tools/mkiosroot-macos.sh OS.dmg SYSTEMOS.dmg APPOS.dmg OUT.img [SIZE]
+#
+# RESTORE.ipsw: iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw (the three
+# images are looked up in its BuildManifest.plist and unpacked to a temporary
+# directory). SIZE defaults to 16g. OUT.img is a raw image for
+#   fastboot -S 512M flash userdata OUT.img       (replaces Android's data)
+#
+# Needs root: ownership (root, mobile 501, _logd 272, ...) must be written as
+# it is in the Apple images. Run it as yourself; it re-runs itself with sudo.
+# Only tools that ship with macOS are used (hdiutil, newfs_hfs, rsync, bsdtar,
+# python3). NO_TWEAKS=1 skips tools/sweet-root-tweaks.py.
+#
+# Differences from the Linux script: the APFS images are mounted by macOS
+# itself (read-only, owners honoured) instead of apfs-fuse, and the HFS+
+# volume is made by newfs_hfs and written by the macOS HFS driver. As there,
+# files are copied through read(), so the copy is uncompressed and carries no
+# extended attributes (rsync -aH: owners, modes, times, symlinks, hard links).
+set -euo pipefail
+
+usage() { sed -n '2,13p' "$0" >&2; exit 2; }
+[[ $(uname) == Darwin ]] || { echo "error: macOS only; use tools/mkiosroot.sh on Linux" >&2; exit 1; }
+case $# in
+2|3) ipsw=$1 out=$2 size=${3:-16g} ;;
+4|5) ipsw= os=$1 sysos=$2 appos=$3 out=$4 size=${5:-16g} ;;
+*) usage ;;
+esac
+[[ -z $ipsw || $ipsw == *.ipsw ]] || usage
+[[ ! -e $out ]] || { echo "refusing to overwrite $out" >&2; exit 1; }
+for t in hdiutil newfs_hfs fsck_hfs rsync bsdtar python3 mkfile; do
+	command -v "$t" >/dev/null || PATH=$PATH:/sbin:/usr/sbin
+	command -v "$t" >/dev/null || { echo "error: $t not found" >&2; exit 1; }
+done
+
+# MKIOSROOT_TEST=1: unprivileged dry run of the script logic (owners wrong).
+test_mode=${MKIOSROOT_TEST:-0}
+if [[ $EUID -ne 0 && $test_mode != 1 ]]; then
+	echo "root is needed to write file owners: re-running with sudo"
+	exec sudo NO_TWEAKS="${NO_TWEAKS:-0}" "$0" "$@"
+fi
+own() { [[ $EUID -ne 0 ]] || chown "$@"; }
+owners=(-owners on); [[ $EUID -eq 0 ]] || owners=()
+
+tools=$(cd "$(dirname "$0")" && pwd)
+abspath() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+out=$(abspath "$out")
+work=$(mktemp -d /private/tmp/mkiosroot.XXXXXX)
+rootmnt=
+made_out=0
+devs=()
+cleanup() {
+	local rc=$? d
+	trap - EXIT
+	[[ -z $rootmnt ]] || umount "$rootmnt" 2>/dev/null || umount -f "$rootmnt" 2>/dev/null || true
+	for d in ${devs[@]+"${devs[@]}"}; do
+		hdiutil detach "$d" >/dev/null 2>&1 || hdiutil detach -force "$d" >/dev/null 2>&1 || true
+	done
+	if mount | grep -q " on $work/"; then
+		echo "still mounted under $work: left in place" >&2
+	else
+		rm -rf "$work"
+	fi
+	if [[ $rc -ne 0 ]]; then
+		[[ $made_out != 1 ]] || rm -f "$out"
+		echo "FAILED (exit $rc)" >&2
+	fi
+	exit $rc
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# --- the three images
+if [[ -n $ipsw ]]; then
+	ipsw=$(abspath "$ipsw")
+	mkdir "$work/dmg"
+	bsdtar -x -f "$ipsw" -C "$work/dmg" BuildManifest.plist
+	names=$(python3 -I - "$work/dmg/BuildManifest.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    m = plistlib.load(f)
+ids = [i for i in m['BuildIdentities'] if i['Info'].get('RestoreBehavior') == 'Erase']
+ids.sort(key=lambda i: i['Info'].get('DeviceClass') != 'd22ap')
+man = ids[0]['Manifest']
+names = [man[k]['Info']['Path'] for k in ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS')]
+assert all(n and '/' not in n and n.endswith('.dmg') for n in names), names
+print(m['ProductVersion'], m['ProductBuildVersion'], *names)
+PY
+	)
+	read -r version build osn sysn appn <<<"$names"
+	echo "iOS $version ($build): OS $osn, SystemOS $sysn, AppOS $appn"
+	echo "unpacking the three images (about 7.5 GB) ..."
+	bsdtar -x -f "$ipsw" -C "$work/dmg" "$osn" "$sysn" "$appn"
+	os=$work/dmg/$osn sysos=$work/dmg/$sysn appos=$work/dmg/$appn
+else
+	os=$(abspath "$os") sysos=$(abspath "$sysos") appos=$(abspath "$appos")
+fi
+for f in "$os" "$sysos" "$appos"; do
+	[[ -f $f ]] || { echo "error: $f not found" >&2; exit 1; }
+done
+
+# hdiutil prints one line per device; the first is the image itself.
+attach() {	# attach ARGS... -> device of the image on stdout
+	local log dev
+	log=$(hdiutil attach "$@" 2>&1) || { echo "$log" >&2; return 1; }
+	dev=$(echo "$log" | awk '/^\/dev\/disk/ {print $1; exit}')
+	[[ -n $dev ]] || { echo "$log" >&2; return 1; }
+	echo "$dev"
+}
+apfs_mount() {	# IMAGE NAME: read-only at $work/NAME (UDIF or raw APFS)
+	mkdir "$work/$2"
+	devs+=("$(attach -noverify -readonly -nobrowse ${owners[@]+"${owners[@]}"} -mountpoint "$work/$2" "$1")")
+	[[ -n $(ls -A "$work/$2") ]] || { echo "error: $1 mounted empty" >&2; exit 1; }
+	# With owners ignored, root sees every file as uid 99.
+	if [[ $EUID -eq 0 && -n $(find "$work/$2" -maxdepth 1 -uid 99 | head -1) ]]; then
+		echo "error: $1 is mounted without ownership" >&2; exit 1
+	fi
+}
+apfs_mount "$os" os
+apfs_mount "$sysos" sysos
+apfs_mount "$appos" appos
+[[ -e $work/os/System/Library/CoreServices/SystemVersion.plist ]] ||
+	{ echo "error: $os does not look like an iOS root filesystem" >&2; exit 1; }
+[[ -d $work/sysos/System/Library/Caches/com.apple.dyld ]] ||
+	{ echo "error: $sysos has no dyld shared cache (not the SystemOS cryptex?)" >&2; exit 1; }
+
+# --- the HFS+ volume
+made_out=1
+mkfile -n "$(echo "$size" | tr 'A-Z' 'a-z')" "$out"
+dev=$(attach -imagekey diskimage-class=CRawDiskImage -nomount "$out")
+devs=("$dev" "${devs[@]}")
+newfs_hfs -s -J -U "$EUID" -G "$(id -g)" -M 755 -v iOSRoot "$dev"
+root=$work/root
+mkdir "$root"
+mount -t hfs -o nobrowse,owners "$dev" "$root"
+rootmnt=$root
+if [[ $EUID -eq 0 ]]; then
+	: > "$root/.owner-test"; chown 272:272 "$root/.owner-test"
+	[[ $(stat -f %u:%g "$root/.owner-test") == 272:272 ]] ||
+		{ echo "error: the HFS+ volume ignores ownership" >&2; exit 1; }
+	rm "$root/.owner-test"
+fi
+
+count() { (cd "$1" && find . ! -path './.fseventsd*' ! -path './.Spotlight-V100*' ! -path './.Trashes*' | wc -l | tr -d ' '); }
+copy() {
+	echo "copying $1 -> ${2#"$root"}/"
+	mkdir -p "$2"
+	rsync -aH --numeric-ids "$1/" "$2/"
+	local a b
+	a=$(count "$1") b=$(count "$2")
+	[[ $a == "$b" ]] || { echo "error: $1 has $a entries, the copy has $b" >&2; exit 1; }
+	echo "  $a entries"
+}
+copy "$work/os" "$root"
+copy "$work/sysos" "$root/private/preboot/Cryptexes/OS"
+copy "$work/appos" "$root/private/preboot/Cryptexes/App"
+
+# Shared cache where dyld looks at ignition level 1: hard links, no extra space.
+dsc=private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
+mkdir -p "$root/System/Library/Caches/com.apple.dyld"
+for f in "$root/$dsc"/*; do
+	ln "$f" "$root/System/Library/Caches/com.apple.dyld/${f##*/}"
+done
+
+# dyld does not search the cryptexes at ignition level 1: hard-link every
+# cryptex file that has no counterpart in the OS root (libobjc-trampolines,
+# libffi-trampolines, libstdc++, ...) to its root path. Symlinks are copied.
+linked=0
+for c in OS App; do
+	while IFS= read -r -d '' f; do
+		f=${f#./}
+		[[ ! -e $root/$f && ! -L $root/$f ]] || continue
+		src=$root/private/preboot/Cryptexes/$c/$f
+		mkdir -p "$root/$(dirname "$f")"
+		if [[ -L $src ]]; then
+			ln -s "$(readlink "$src")" "$root/$f"
+			own -h "$(stat -f %u:%g "$src")" "$root/$f"
+		else
+			ln "$src" "$root/$f"
+		fi
+		echo "linked $c:/$f"
+		linked=$((linked + 1))
+	done < <(cd "$root/private/preboot/Cryptexes/$c" && find . ! -type d ! -path './System/Library/Caches/com.apple.dyld/*' -print0)
+done
+echo "$linked cryptex-only files linked into the root"
+
+# logd's log stores, normally made at restore: it checks owner _logd (272)
+# and mode, plus a .migrated marker, else asks a helper and crashes
+# ("BUG IN LIBTRACE: Failed to migrate directory").
+db=$root/private/var/db
+mkdir -p "$db/diagnostics/timesync" "$db/uuidtext"
+chmod 0751 "$db/diagnostics"; chmod 0755 "$db/uuidtext" "$db/diagnostics/timesync"
+for d in diagnostics uuidtext diagnostics/timesync; do
+	: > "$db/$d/.migrated"; chmod 0644 "$db/$d/.migrated"
+	own 272:272 "$db/$d" "$db/$d/.migrated"
+done
+
+# System keybag for the built-in AppleKeyStore (no passcode).
+mkdir -p "$root/private/var/keybags"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' \
+	> "$root/private/var/keybags/systembag.kb"
+chmod 0700 "$root/private/var/keybags"; chmod 0600 "$root/private/var/keybags/systembag.kb"
+own 0:0 "$root/private/var/keybags" "$root/private/var/keybags/systembag.kb"
+
+if [[ ${NO_TWEAKS:-0} != 1 ]]; then
+	python3 "$tools/sweet-root-tweaks.py" "$root"
+fi
+
+# What macOS itself may have dropped on the volume.
+rm -rf "$root"/.fseventsd "$root"/.Spotlight-V100 "$root"/.Trashes "$root"/.TemporaryItems
+find "$root" -xattrname com.apple.provenance -print0 2>/dev/null |
+	xargs -0 xattr -s -d com.apple.provenance 2>/dev/null || true
+
+df -h "$root"
+sync
+umount "$root"
+rootmnt=
+fsck_hfs -fn "$dev"
+hdiutil detach "$dev" >/dev/null 2>&1
+devs=("${devs[@]:1}")
+[[ -z ${SUDO_UID:-} ]] || chown "$SUDO_UID:${SUDO_GID:-0}" "$out"
+echo "sha256 $(shasum -a 256 "$out" | cut -d' ' -f1)"
+ls -l "$out"
+echo "done: $out"
+echo "flash (replaces Android's data partition):  fastboot -S 512M flash userdata $out"

@@ -53,12 +53,14 @@
     "boot_image_built_with_real_donor": true,
     "fastboot_boot_tested": true,
     "partitions_flashed_or_erased_by_host": false,
-    "primary_blocker": "no iOS root image on userdata yet (needs the iPhone X 16.7 IPSW and an explicit OK to overwrite userdata); eMMC driver is read-only; no touch/keys drivers for this board",
+    "primary_blocker": "no iOS root image on userdata yet (needs the iPhone X 16.7.16 IPSW download OK, a sudo run of tools/mkiosroot-macos.sh by the user, and an explicit OK to overwrite userdata); no touch driver for this board",
     "boot_image": "shim/out/sargo-shim-boot.img sha256 b353257ab3ac69619bdacb2d0508e16a70bfd1d614d07c9e0dad46c30a1fd643 (commit 09b3358)",
     "boot_path": "direct-boot shim (shim/build.sh), no UEFI; display via ABL's PP0 autorefresh, never CTL_START",
     "xnu_boots": "2026-11-27: XNU 8796 BONITO kernel boots to the md0 test init (PID 1 prints 'SWEET init: still alive'); cpus=1",
     "ios_userland_tested": false,
-    "emmc": "2026-11-28: shim/emmc.c re-initialises the host ABL leaves reset (19.2 MHz, 8-bit, legacy timing); XNU bonito_sdhci.c (read-only) finds userdata from the GPT",
+    "emmc": "2026-11-28: shim/emmc.c re-initialises the host ABL leaves reset (19.2 MHz, 8-bit, legacy timing); XNU bonito_sdhci.c finds userdata from the GPT (read path proven on hardware). Write path (emmcrw=1: CMD24/25, bounded to the partition) built locally 2026-11-28, kernel sha256 6ac2de87...4e05, NOT yet run on hardware",
+    "ios_root_builder": "tools/mkiosroot-macos.sh (dry-run tested on fake images only)",
+    "keys": "sweet_keys.c started from the eMMC root init; PM660 PON power/volume-down expected to work (same SPMI arbiter addresses), untested",
     "local_kernel_build": "tools/xnu-relink.sh (relink against CI run 46113168717 objects); booted on hardware 2026-11-28"
   },
   "live_device_tree": {

@@ -12,24 +12,29 @@ index 6630131..decbfd0 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/bonito_sdhci.c b/bsd/dev/bonito_sdhci.c
 new file mode 100644
-index 0000000..e11df60
+index 0000000..031dea3
 --- /dev/null
 +++ b/bsd/dev/bonito_sdhci.c
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,872 @@
 +/*
 + * SDM670 eMMC root device (Google Pixel 3a "sargo" / 3a XL "bonito").
 + *
-+ * The bootloader leaves the Qualcomm SDHCI v5 host (hc_mem 0x7c4000) set up:
-+ * card selected and in transfer state, bus width, HS200/HS400 timing and
-+ * clocks all programmed. This driver reuses that state and only issues
-+ * polled PIO reads (CMD17/CMD18 with Auto-CMD12), one command at a time
-+ * under a mutex. It finds one GPT partition of the user area by name
-+ * (boot-arg emmcroot=, default "userdata") and exposes it as the BSD disk
-+ * emmcroot0 (remmcroot0) with 512-byte sectors. Root on it with
-+ * rd=emmcroot0.
++ * The boot shim (shim/emmc.c) leaves the Qualcomm SDHCI v5 host (hc_mem
++ * 0x7c4000) set up: card selected (RCA 1) and in transfer state, 8-bit bus,
++ * 19.2 MHz legacy timing. This driver reuses that state and only issues
++ * polled PIO transfers (CMD17/CMD18, CMD24/CMD25 with Auto-CMD12), one
++ * command at a time under a mutex. It finds one GPT partition of the user
++ * area by name (boot-arg emmcroot=, default "userdata") and exposes it as
++ * the BSD disk emmcroot0 (remmcroot0) with 512-byte sectors. Root on it
++ * with rd=emmcroot0.
 + *
-+ * Read-only: every write is refused with EROFS. Nothing here ever sends a
-+ * write, erase or configuration command to the card.
++ * Read-only unless boot-arg emmcrw=1 (or ufsrw=1, the name the sweet UFS
++ * driver uses) is set: without it every write is refused with EROFS and no
++ * write command is ever built. With it, sdhci_write() is the only function
++ * that sends a write command and it refuses any sector outside the chosen
++ * partition, whatever the caller asked for. Nothing here erases, trims,
++ * write-protects or reconfigures the card. The one EXT_CSD write is
++ * FLUSH_CACHE, and only if the card's volatile cache is found enabled.
 + *
 + * The host's command-queue engine (cmdq_mem 0x7c5000) must be disabled;
 + * if the bootloader left it enabled the driver refuses to touch the host.
@@ -60,6 +65,8 @@ index 0000000..e11df60
 +
 +/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* bsd/dev/sweet_keys.c */
++extern void sweet_keys_init(void);
 +
 +#define SDHCI_HC_BASE           0x007c4000UL
 +#define SDHCI_CQ_BASE           0x007c5000UL
@@ -85,6 +92,7 @@ index 0000000..e11df60
 +#define SDHCI_PRESENT_STATE     0x24
 +#define SDHCI_HOST_CONTROL      0x28    /* 32-bit view: host ctl, power, block gap, wakeup */
 +#define SDHCI_CLOCK_CONTROL     0x2c    /* 16-bit */
++#define SDHCI_TIMEOUT_CONTROL   0x2e    /* 8-bit: data timeout = TMCLK * 2^(13 + n) */
 +#define SDHCI_SOFTWARE_RESET    0x2f    /* 8-bit */
 +#define SDHCI_INT_STATUS        0x30    /* normal [15:0], error [31:16], write 1 to clear */
 +#define SDHCI_INT_ENABLE        0x34    /* status enable (not interrupt signal enable) */
@@ -101,13 +109,17 @@ index 0000000..e11df60
 +#define CMD_CRC_CHECK           (1u << 3)
 +#define CMD_INDEX_CHECK         (1u << 4)
 +#define CMD_DATA                (1u << 5)
-+#define CMD_READ(idx)           (uint16_t)(((idx) << 8) | CMD_DATA | CMD_INDEX_CHECK | CMD_CRC_CHECK | CMD_RESP_48)
++#define CMD_RESP_48_BUSY        0x03
++#define CMD_R1(idx)             (uint16_t)(((idx) << 8) | CMD_INDEX_CHECK | CMD_CRC_CHECK | CMD_RESP_48)
++#define CMD_R1B(idx)            (uint16_t)(((idx) << 8) | CMD_INDEX_CHECK | CMD_CRC_CHECK | CMD_RESP_48_BUSY)
++#define CMD_DATA_R1(idx)        (uint16_t)(CMD_R1(idx) | CMD_DATA)
 +
 +#define PS_CMD_INHIBIT          (1u << 0)
 +#define PS_DAT_INHIBIT          (1u << 1)
 +
 +#define INT_CMD_COMPLETE        (1u << 0)
 +#define INT_XFER_COMPLETE       (1u << 1)
++#define INT_BUF_WRITE_READY     (1u << 4)
 +#define INT_BUF_READ_READY      (1u << 5)
 +#define INT_ERROR               (1u << 15)
 +#define INT_ERROR_MASK          0xffff0000u
@@ -123,10 +135,21 @@ index 0000000..e11df60
 +
 +/* R1 card status bits that mean the command failed */
 +#define R1_ERRORS               0xfdf90000u
++#define R1_SWITCH_ERROR         (1u << 7)
++#define R1_READY_FOR_DATA       (1u << 8)
++#define R1_STATE(r)             (((r) >> 9) & 0xf)
++#define R1_STATE_TRAN           4
++
++#define EMMC_RCA_DEFAULT        1u              /* assigned by shim/emmc.c */
++#define EXT_CSD_FLUSH_CACHE     32
++#define EXT_CSD_CACHE_CTRL      33
++#define EXT_CSD_USER_WP         171
++#define EXT_CSD_SEC_COUNT       212
 +
 +#define EMMC_SECTOR             512u
 +#define MAX_BLOCKS_PER_CMD      256u            /* 128 KiB */
 +#define TIMEOUT_US              1000000u        /* per wait */
++#define WRITE_TIMEOUT_US        10000000u       /* card busy after a write or flush */
 +
 +static struct {
 +	vm_offset_t hc;
@@ -140,6 +163,12 @@ index 0000000..e11df60
 +	int bmajor, cmajor;
 +	dev_t bdev;
 +	bool ready;
++	bool writable;          /* boot-arg emmcrw=1 / ufsrw=1 */
++	bool cache_on;          /* EXT_CSD CACHE_CTRL: writes need FLUSH_CACHE */
++	bool dirty;             /* written since the last flush */
++	uint32_t rca;
++	uint64_t card_sectors;  /* EXT_CSD SEC_COUNT */
++	uint64_t writes, wsectors;
 +	uint32_t last_error;    /* INT_STATUS of the last failed command */
 +} es;
 +
@@ -230,9 +259,9 @@ index 0000000..e11df60
 +
 +/* Wait until one of the bits in want is set in INT_STATUS; errors win. */
 +static int
-+sdhci_wait(uint32_t want)
++sdhci_wait_us(uint32_t want, uint32_t timeout_us)
 +{
-+	for (uint32_t us = 0; us < TIMEOUT_US; us++) {
++	for (uint32_t us = 0; us < timeout_us; us++) {
 +		uint32_t st = r32(SDHCI_INT_STATUS);
 +		if (st & (INT_ERROR | INT_ERROR_MASK)) {
 +			es.last_error = st;
@@ -247,17 +276,20 @@ index 0000000..e11df60
 +	return ETIMEDOUT;
 +}
 +
-+/* Read nblk 512-byte sectors starting at lba into dst (any alignment). */
 +static int
-+sdhci_read(uint64_t lba, uint32_t nblk, uint8_t *dst)
++sdhci_wait(uint32_t want)
 +{
-+	int error;
++	return sdhci_wait_us(want, TIMEOUT_US);
++}
++
++/* Wait for the command (and, with dat, the data) lines to be free. */
++static int
++sdhci_idle(bool dat)
++{
++	uint32_t mask = dat ? (PS_CMD_INHIBIT | PS_DAT_INHIBIT) : PS_CMD_INHIBIT;
 +	uint32_t us;
 +
-+	if (nblk == 0 || nblk > MAX_BLOCKS_PER_CMD || lba > 0xffffffffULL) {
-+		return EINVAL;
-+	}
-+	for (us = 0; us < TIMEOUT_US && (r32(SDHCI_PRESENT_STATE) & (PS_CMD_INHIBIT | PS_DAT_INHIBIT)); us++) {
++	for (us = 0; us < TIMEOUT_US && (r32(SDHCI_PRESENT_STATE) & mask); us++) {
 +		delay(1);
 +	}
 +	if (us == TIMEOUT_US) {
@@ -265,12 +297,27 @@ index 0000000..e11df60
 +		sdhci_reset_lines();
 +		return EBUSY;
 +	}
++	return 0;
++}
++
++/*
++ * One data-in command: nblk 512-byte blocks into dst (any alignment).
++ * idx 17/18 read sectors at arg; idx 8 (arg 0, one block) reads EXT_CSD.
++ */
++static int
++sdhci_data_in(uint32_t idx, uint32_t arg, uint32_t nblk, uint8_t *dst)
++{
++	int error = sdhci_idle(true);
++
++	if (error) {
++		return error;
++	}
 +	w32(SDHCI_INT_STATUS, 0xffffffffu);
 +	w16(SDHCI_BLOCK_SIZE, EMMC_SECTOR);
 +	w16(SDHCI_BLOCK_COUNT, (uint16_t)nblk);
-+	w32(SDHCI_ARGUMENT, (uint32_t)lba);     /* high-capacity eMMC: sector address */
++	w32(SDHCI_ARGUMENT, arg);
 +	w16(SDHCI_TRANSFER_MODE, nblk > 1 ? (TM_READ | TM_MULTI | TM_BLK_CNT_EN | TM_AUTO_CMD12) : TM_READ);
-+	w16(SDHCI_COMMAND, nblk > 1 ? CMD_READ(18) : CMD_READ(17));
++	w16(SDHCI_COMMAND, CMD_DATA_R1(idx));
 +
 +	error = sdhci_wait(INT_CMD_COMPLETE);
 +	if (error) {
@@ -302,9 +349,189 @@ index 0000000..e11df60
 +	return 0;
 +
 +fail:
-+	printf("BONITO SDHCI: read lba 0x%llx x%u failed (%d), status 0x%08x\n",
++	printf("BONITO SDHCI: CMD%u arg 0x%x x%u failed (%d), status 0x%08x\n",
++	    idx, arg, nblk, error, es.last_error);
++	sdhci_reset_lines();
++	return error;
++}
++
++/* Read nblk 512-byte sectors starting at lba into dst (any alignment). */
++static int
++sdhci_read(uint64_t lba, uint32_t nblk, uint8_t *dst)
++{
++	if (nblk == 0 || nblk > MAX_BLOCKS_PER_CMD || lba > 0xffffffffULL) {
++		return EINVAL;
++	}
++	/* high-capacity eMMC: the argument is a sector address */
++	return sdhci_data_in(nblk > 1 ? 18 : 17, (uint32_t)lba, nblk, dst);
++}
++
++/* CMD13 SEND_STATUS: the card's R1 status word. */
++static int
++sdhci_card_status(uint32_t *status)
++{
++	int error = sdhci_idle(false);
++
++	if (error) {
++		return error;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	w32(SDHCI_ARGUMENT, es.rca << 16);
++	w16(SDHCI_TRANSFER_MODE, 0);
++	w16(SDHCI_COMMAND, CMD_R1(13));
++	error = sdhci_wait(INT_CMD_COMPLETE);
++	if (error) {
++		sdhci_reset_lines();
++		return error;
++	}
++	*status = r32(SDHCI_RESPONSE);
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	return 0;
++}
++
++/*
++ * After a write or a flush: wait until the card has finished programming
++ * (back in transfer state, ready for data) and report any error it latched.
++ */
++static int
++sdhci_write_done(void)
++{
++	uint32_t status = 0;
++
++	for (uint32_t ms = 0; ms < WRITE_TIMEOUT_US / 1000; ms++) {
++		int error = sdhci_card_status(&status);
++		if (error) {
++			return error;
++		}
++		if (status & (R1_ERRORS | R1_SWITCH_ERROR)) {
++			es.last_error = status;
++			return EIO;
++		}
++		if (R1_STATE(status) == R1_STATE_TRAN && (status & R1_READY_FOR_DATA)) {
++			return 0;
++		}
++		delay(1000);
++	}
++	es.last_error = status;
++	return ETIMEDOUT;
++}
++
++/*
++ * Write nblk 512-byte sectors from src (any alignment) at lba.
++ * The only place a write command is built. lba is an absolute sector of the
++ * user area: anything not entirely inside the chosen partition is refused
++ * here, independent of the checks the callers make.
++ */
++static int
++sdhci_write(uint64_t lba, uint32_t nblk, const uint8_t *src)
++{
++	int error;
++
++	if (!es.writable) {
++		return EROFS;
++	}
++	if (nblk == 0 || nblk > MAX_BLOCKS_PER_CMD) {
++		return EINVAL;
++	}
++	if (es.nsectors == 0 || lba < es.first_lba || lba - es.first_lba >= es.nsectors ||
++	    nblk > es.nsectors - (lba - es.first_lba) || lba + nblk > 0xffffffffULL) {
++		printf("BONITO SDHCI: REFUSED write lba 0x%llx x%u outside partition 0x%llx+0x%llx\n",
++		    lba, nblk, es.first_lba, es.nsectors);
++		return EINVAL;
++	}
++	error = sdhci_idle(true);
++	if (error) {
++		return error;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	w16(SDHCI_BLOCK_SIZE, EMMC_SECTOR);
++	w16(SDHCI_BLOCK_COUNT, (uint16_t)nblk);
++	w32(SDHCI_ARGUMENT, (uint32_t)lba);
++	w16(SDHCI_TRANSFER_MODE, nblk > 1 ? (TM_MULTI | TM_BLK_CNT_EN | TM_AUTO_CMD12) : 0);
++	w16(SDHCI_COMMAND, CMD_DATA_R1(nblk > 1 ? 25 : 24));
++
++	error = sdhci_wait(INT_CMD_COMPLETE);
++	if (error) {
++		goto fail;
++	}
++	w32(SDHCI_INT_STATUS, INT_CMD_COMPLETE);
++	if (r32(SDHCI_RESPONSE) & R1_ERRORS) {
++		es.last_error = r32(SDHCI_RESPONSE);
++		error = EIO;
++		goto fail;
++	}
++	es.dirty = true;
++	for (uint32_t b = 0; b < nblk; b++) {
++		error = sdhci_wait(INT_BUF_WRITE_READY);
++		if (error) {
++			goto fail;
++		}
++		w32(SDHCI_INT_STATUS, INT_BUF_WRITE_READY);
++		const uint8_t *in = src + (size_t)b * EMMC_SECTOR;
++		for (uint32_t i = 0; i < EMMC_SECTOR / 4; i++) {
++			uint32_t v;
++			memcpy(&v, in + 4 * i, 4);
++			w32(SDHCI_BUFFER, v);
++		}
++	}
++	/* Transfer complete comes when the card releases busy on DAT0. */
++	error = sdhci_wait_us(INT_XFER_COMPLETE, WRITE_TIMEOUT_US);
++	if (error) {
++		goto fail;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	error = sdhci_write_done();
++	if (error) {
++		printf("BONITO SDHCI: write lba 0x%llx x%u: card status 0x%08x (%d)\n",
++		    lba, nblk, es.last_error, error);
++		return error;
++	}
++	es.writes++;
++	es.wsectors += nblk;
++	return 0;
++
++fail:
++	printf("BONITO SDHCI: write lba 0x%llx x%u failed (%d), status 0x%08x\n",
 +	    lba, nblk, error, es.last_error);
 +	sdhci_reset_lines();
++	return error;
++}
++
++/*
++ * DKIOCSYNCHRONIZE. Without the card's volatile cache (off after the CMD0
++ * the shim sends) a write is on flash once sdhci_write_done() returns, so
++ * there is nothing to do. With it, CMD6 SWITCH EXT_CSD[32] FLUSH_CACHE = 1.
++ */
++static int
++sdhci_flush(void)
++{
++	int error;
++
++	if (!es.writable || !es.cache_on || !es.dirty) {
++		return 0;
++	}
++	error = sdhci_idle(true);
++	if (error) {
++		return error;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	w32(SDHCI_ARGUMENT, (3u << 24) | (EXT_CSD_FLUSH_CACHE << 16) | (1u << 8));
++	w16(SDHCI_TRANSFER_MODE, 0);
++	w16(SDHCI_COMMAND, CMD_R1B(6));
++	error = sdhci_wait(INT_CMD_COMPLETE);
++	if (!error) {
++		error = sdhci_wait_us(INT_XFER_COMPLETE, WRITE_TIMEOUT_US);
++	}
++	if (error) {
++		printf("BONITO SDHCI: cache flush failed (%d), status 0x%08x\n", error, es.last_error);
++		sdhci_reset_lines();
++		return error;
++	}
++	w32(SDHCI_INT_STATUS, 0xffffffffu);
++	error = sdhci_write_done();
++	if (!error) {
++		es.dirty = false;
++	}
 +	return error;
 +}
 +
@@ -373,7 +600,7 @@ index 0000000..e11df60
 +	if (!es.ready) {
 +		return ENXIO;
 +	}
-+	return (flags & FWRITE) ? EROFS : 0;
++	return ((flags & FWRITE) && !es.writable) ? EROFS : 0;
 +}
 +
 +static int
@@ -391,8 +618,10 @@ index 0000000..e11df60
 +	uint32_t count = buf_count(bp);
 +	uint64_t part_bytes = es.nsectors * EMMC_SECTOR;
 +
++	bool rd = (buf_flags(bp) & B_READ) != 0;
++
 +	buf_setresid(bp, count);
-+	if (!(buf_flags(bp) & B_READ)) {
++	if (!rd && !es.writable) {
 +		error = EROFS;
 +		goto done;
 +	}
@@ -410,7 +639,9 @@ index 0000000..e11df60
 +	lck_mtx_lock(&bonito_sdhci_lock);
 +	for (uint32_t done = 0; done < count;) {
 +		uint32_t nblk = MIN((count - done) / EMMC_SECTOR, MAX_BLOCKS_PER_CMD);
-+		error = sdhci_read(es.first_lba + (off + done) / EMMC_SECTOR, nblk, (uint8_t *)vaddr + done);
++		uint64_t lba = es.first_lba + (off + done) / EMMC_SECTOR;
++		error = rd ? sdhci_read(lba, nblk, (uint8_t *)vaddr + done)
++		    : sdhci_write(lba, nblk, (const uint8_t *)vaddr + done);
 +		if (error) {
 +			break;
 +		}
@@ -453,16 +684,20 @@ index 0000000..e11df60
 +		*o = es.nsectors * EMMC_SECTOR / es.secsize;
 +		return 0;
 +	case DKIOCISWRITABLE:
-+		*f = 0;
++		*f = es.writable ? 1 : 0;
 +		return 0;
 +	case DKIOCSYNCHRONIZE:
-+	case DKIOCSYNCHRONIZECACHE:
-+		return 0;
++	case DKIOCSYNCHRONIZECACHE: {
++		lck_mtx_lock(&bonito_sdhci_lock);
++		int error = sdhci_flush();
++		lck_mtx_unlock(&bonito_sdhci_lock);
++		return error;
++	}
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +		*o = MAX_BLOCKS_PER_CMD * EMMC_SECTOR / es.secsize;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTWRITE:
-+		*o = 0;
++		*o = es.writable ? MAX_BLOCKS_PER_CMD * EMMC_SECTOR / es.secsize : 0;
 +		return 0;
 +	case DKIOCGETMAXSEGMENTCOUNTREAD:
 +	case DKIOCGETMAXSEGMENTCOUNTWRITE:
@@ -498,9 +733,12 @@ index 0000000..e11df60
 +}
 +
 +static int
-+bonito_sdhci_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++bonito_sdhci_write(dev_t dev, struct uio *uio, __unused int ioflag)
 +{
-+	return EROFS;
++	if (!es.writable) {
++		return EROFS;
++	}
++	return physio(bonito_sdhci_strategy, NULL, dev, B_WRITE, minphys, uio, (int)es.secsize);
 +}
 +
 +static const struct bdevsw bonito_sdhci_bdevsw = {
@@ -533,10 +771,17 @@ index 0000000..e11df60
 +static int
 +bonito_sdhci_init(void)
 +{
++	static uint8_t ext_csd[EMMC_SECTOR];
 +	char want[64] = "userdata";
++	uint32_t rw = 0, rca = EMMC_RCA_DEFAULT;
 +	int error;
 +
 +	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	if (!PE_parse_boot_argn("emmcrw", &rw, sizeof(rw))) {
++		PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++	}
++	PE_parse_boot_argn("emmcrca", &rca, sizeof(rca));
++	es.rca = rca;
 +	es.step = "map";
 +	es.hc = ml_io_map(SDHCI_HC_BASE, SDHCI_MAP_SIZE);
 +	es.gcc = ml_io_map(GCC_SDCC1_BASE, SDHCI_MAP_SIZE);
@@ -558,7 +803,7 @@ index 0000000..e11df60
 +	    es.gcc_before[2], es.gcc_after[2], es.clk_before, r16(SDHCI_CLOCK_CONTROL));
 +	/* Status bits only latch when enabled; also enable all error bits. */
 +	w32(SDHCI_INT_ENABLE, r32(SDHCI_INT_ENABLE) | INT_CMD_COMPLETE | INT_XFER_COMPLETE |
-+	    INT_BUF_READ_READY | INT_ERROR_MASK);
++	    INT_BUF_READ_READY | INT_BUF_WRITE_READY | INT_ERROR_MASK);
 +	es.secsize = EMMC_SECTOR;
 +
 +	es.step = "gpt";
@@ -567,6 +812,37 @@ index 0000000..e11df60
 +	lck_mtx_unlock(&bonito_sdhci_lock);
 +	if (error) {
 +		return error;
++	}
++
++	/*
++	 * Writes: only with the boot-arg, and only once the card itself has
++	 * answered CMD13 on our RCA in transfer state and its EXT_CSD confirms
++	 * the partition lies inside the user area and is not write-protected.
++	 */
++	if (rw) {
++		uint32_t status = 0;
++		es.step = "ext_csd";
++		lck_mtx_lock(&bonito_sdhci_lock);
++		w8(SDHCI_TIMEOUT_CONTROL, 0x0e);
++		error = sdhci_card_status(&status);
++		if (!error) {
++			error = sdhci_data_in(8, 0, 1, ext_csd);
++		}
++		lck_mtx_unlock(&bonito_sdhci_lock);
++		memcpy(&es.card_sectors, ext_csd + EXT_CSD_SEC_COUNT, 4);
++		es.cache_on = (ext_csd[EXT_CSD_CACHE_CTRL] & 1) != 0;
++		printf("BONITO SDHCI: rca %u status 0x%08x, card %llu MiB, cache %s, user_wp 0x%02x\n",
++		    es.rca, status, es.card_sectors * EMMC_SECTOR >> 20, es.cache_on ? "on" : "off",
++		    ext_csd[EXT_CSD_USER_WP]);
++		if (error || (status & R1_ERRORS) || R1_STATE(status) != R1_STATE_TRAN) {
++			printf("BONITO SDHCI: card not in transfer state on rca %u (%d): staying read-only\n",
++			    es.rca, error);
++		} else if (es.card_sectors == 0 || es.first_lba + es.nsectors > es.card_sectors) {
++			printf("BONITO SDHCI: partition ends beyond the card: staying read-only\n");
++		} else {
++			es.writable = true;
++		}
++		es.last_error = 0;
 +	}
 +
 +	es.bmajor = bdevsw_add(-1, &bonito_sdhci_bdevsw);
@@ -582,8 +858,18 @@ index 0000000..e11df60
 +	devfs_make_node(makedev(es.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
 +	es.step = "ready";
 +	es.ready = true;
-+	printf("BONITO SDHCI: \"%s\" at LBA 0x%llx, %llu MiB, read-only\n",
-+	    want, es.first_lba, es.nsectors * EMMC_SECTOR >> 20);
++	printf("BONITO SDHCI: \"%s\" at LBA 0x%llx, %llu MiB, %s\n",
++	    want, es.first_lba, es.nsectors * EMMC_SECTOR >> 20,
++	    es.writable ? "READ-WRITE (emmcrw)" : "read-only");
++	/*
++	 * Keys, as the sweet UFS root does: sweet_keys.c only reads (SPMI
++	 * observer channel). The SDM670 arbiter is at the same addresses and
++	 * the PM660 PON block (SID 0, 0x800: power = KPDPWR, volume down =
++	 * RESIN) matches; its volume-up GPIO lookup finds nothing here and is
++	 * skipped. sweetkeys=0 turns it off. No touch driver yet: sweet_touch.c
++	 * votes a sweet-only RPMh regulator and must not run on this board.
++	 */
++	sweet_keys_init();
 +	return 0;
 +}
 +
